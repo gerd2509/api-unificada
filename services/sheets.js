@@ -1808,6 +1808,17 @@ async function ensureHorariosSchema() {
       creado_en TIMESTAMPTZ NOT NULL DEFAULT now()
     );
     CREATE INDEX IF NOT EXISTS ix_horcambios_sede_fecha ON horario_cambios (sede, fecha);
+    -- Plan explícito de descansos entre semana por mes (p.ej. diciembre 2026). Si un
+    -- asesor tiene fila acá para el mes, sus días de descanso entre semana son
+    -- exactamente estos (en vez de la rotación automática por grupo).
+    CREATE TABLE IF NOT EXISTS horario_descansos_sem (
+      sede TEXT NOT NULL,
+      anio INTEGER NOT NULL,
+      mes INTEGER NOT NULL,
+      asesor TEXT NOT NULL,
+      dias INTEGER[] NOT NULL,
+      PRIMARY KEY (sede, anio, mes, asesor)
+    );
   `);
   horariosListos = true;
 }
@@ -1832,7 +1843,9 @@ app.get('/horarios/reglas', async (req, res) => {
     asesoresPorSlot.rows.forEach(r => { if (!mapa.has(r.slot_id)) mapa.set(r.slot_id, []); mapa.get(r.slot_id).push(r.asesor); });
     const rotacion = await pgPool.query(
       `SELECT asesor, grupo, dia_fijo AS "diaFijo", inamovible, nota FROM horario_rotacion WHERE sede = $1`, [sede]);
-    res.json({ slots: slots.rows.map(s => ({ ...s, asesores: mapa.get(s.id) || [] })), rotacion: rotacion.rows });
+    const descansosSem = await pgPool.query(
+      `SELECT asesor, dias FROM horario_descansos_sem WHERE sede = $1 AND anio = $2 AND mes = $3 ORDER BY asesor`, [sede, anio, mes]);
+    res.json({ slots: slots.rows.map(s => ({ ...s, asesores: mapa.get(s.id) || [] })), rotacion: rotacion.rows, descansosSem: descansosSem.rows });
   } catch (e) { console.error('❌ GET /horarios/reglas:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
 });
 
@@ -1866,6 +1879,17 @@ app.put('/horarios/reglas', async (req, res) => {
          VALUES ($1,$2,$3,$4,$5,$6, now())
          ON CONFLICT (sede, asesor) DO UPDATE SET grupo=$3, dia_fijo=$4, inamovible=$5, nota=$6, actualizado_en=now()`,
         [sede, r.asesor, r.grupo ?? null, r.diaFijo ?? null, !!r.inamovible, r.nota || null]);
+    }
+    // Plan explícito del mes: solo se toca si viene en el body (clientes viejos no lo mandan).
+    if (Array.isArray(b.descansosSem)) {
+      await client.query(`DELETE FROM horario_descansos_sem WHERE sede = $1 AND anio = $2 AND mes = $3`, [sede, anio, mes]);
+      for (const d of b.descansosSem) {
+        if (!d || !d.asesor) continue;
+        const dias = (d.dias || []).map(n => parseInt(n, 10)).filter(n => n >= 1 && n <= 31);
+        await client.query(
+          `INSERT INTO horario_descansos_sem (sede, anio, mes, asesor, dias) VALUES ($1,$2,$3,$4,$5)
+           ON CONFLICT (sede, anio, mes, asesor) DO UPDATE SET dias = $5`, [sede, anio, mes, d.asesor, dias]);
+      }
     }
     await client.query('COMMIT');
     res.json({ success: true });
