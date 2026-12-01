@@ -162,6 +162,37 @@ async function getSheetValuesChunked(sheets, spreadsheetId, range, chunk = 4000)
   return all;
 }
 
+// 📏 GET /capacidad/:sheetName — cuántas respuestas tiene la hoja del formulario vs. el tope
+// de 100.000 filas (al llegar ahí la hoja deja de recibir respuestas y hay que cambiarla).
+// Solo lee la columna A (barata) y se cachea 10 min. Si la service account no tiene acceso
+// devuelve { sinPermiso: true } (200) para que el front lo avise en vez de romperse.
+const LIMITE_FILAS_FORM = 100000;
+const capacidadCache = new Map();
+app.get('/capacidad/:sheetName', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const config = sheetsConfigs[req.params.sheetName];
+  if (!config) return res.status(400).json({ error: 'El nombre del formulario no es válido.' });
+  const hit = capacidadCache.get(req.params.sheetName);
+  if (hit && !req.query.fresh && Date.now() - hit.ts < 10 * 60 * 1000) return res.json(hit.data);
+  try {
+    const client = await googleAuthConfigs[config.authKey].getClient();
+    const sheets = google.sheets({ version: 'v4', auth: client });
+    const tab = config.range.split('!')[0];
+    const r = await sheets.spreadsheets.values.get({ spreadsheetId: config.spreadsheetId, range: `${tab}!A:A` });
+    const vals = r.data.values || [];
+    const filas = Math.max(0, vals.length - 1);   // sin el encabezado
+    const ultima = filas ? String((vals[vals.length - 1] || [])[0] || '') : '';
+    const data = { filas, limite: LIMITE_FILAS_FORM, restantes: Math.max(0, LIMITE_FILAS_FORM - filas),
+      pct: Math.round((filas / LIMITE_FILAS_FORM) * 1000) / 10, ultima, spreadsheetId: config.spreadsheetId };
+    capacidadCache.set(req.params.sheetName, { ts: Date.now(), data });
+    res.json(data);
+  } catch (e) {
+    const sinPermiso = e && (e.code === 403 || /permission/i.test(e.message || ''));
+    console.error('❌ GET /capacidad:', e.message);
+    res.json({ filas: null, limite: LIMITE_FILAS_FORM, sinPermiso, error: sinPermiso ? 'sin-permiso' : 'error', spreadsheetId: config.spreadsheetId });
+  }
+});
+
 // 📌 Ruta dinámica: /form/:sheetName
 app.get('/data/:sheetName', async (req, res) => {
   const { sheetName } = req.params;
