@@ -98,9 +98,11 @@ const sheetsConfigs = {
     spreadsheetId: '1q8flDOGxiZdhmP3Kpz4m8s74AKb6b8j60hgRlqfNpPo',
     range: 'Respuestas de formulario 1!A:ZZZ',
   },
+  // Hoja nueva desde 30-nov-2026 (la anterior, 1bEfZoN_…, llegó a 100k filas; todo su
+  // histórico ya está en la tabla gestion).
   sedes: {
     authKey: 'claveUnica',
-    spreadsheetId: '1bEfZoN_NqqWOKJ3vQrEAmaaaSRl3TsCJ2hDs51ni7Nw',
+    spreadsheetId: '1jmu310_N-RKX-OZAB1wZ8Ao7JjtNWtTnUXgosjbzLa0',
     range: 'Respuestas de formulario 1!A:ZZZ',
   },
   // Formulario de DERIVACIÓN por sede (Lambayeque / Ferreñafe) → cruce con ventas (atribución sedes).
