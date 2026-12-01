@@ -1576,6 +1576,115 @@ app.get('/recordatorios/stream', (req, res) => {
   });
 });
 
+// ═════════════════════════════════════════════════════════════════════════════
+// 📈 CARTERAS DE PISO POR MES (Tendencia de Cartera). Se guarda solo lo que usa el
+// cálculo de Avance de Cartera: DNI, asesor, sede (ZONA tal cual), tipo de cliente y
+// teléfonos. Subir de nuevo un mes REEMPLAZA su cartera.
+// ═════════════════════════════════════════════════════════════════════════════
+let carteraPisoLista = false;
+async function ensureCarteraPisoSchema() {
+  if (!pgPool || carteraPisoLista) return;
+  await pgPool.query(`
+    CREATE TABLE IF NOT EXISTS cartera_piso_mes (
+      anio INTEGER NOT NULL,
+      mes INTEGER NOT NULL,
+      archivo TEXT,
+      filas INTEGER NOT NULL DEFAULT 0,
+      subido_por TEXT,
+      subido_en TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (anio, mes)
+    );
+    CREATE TABLE IF NOT EXISTS cartera_piso_cli (
+      id BIGSERIAL PRIMARY KEY,
+      anio INTEGER NOT NULL,
+      mes INTEGER NOT NULL,
+      dni TEXT,
+      asesor TEXT,
+      sede TEXT,
+      tipo_cliente TEXT,
+      telefonos TEXT
+    );
+    CREATE INDEX IF NOT EXISTS ix_cartera_piso_cli_mes ON cartera_piso_cli (anio, mes);
+  `);
+  carteraPisoLista = true;
+}
+
+// GET /cartera-piso/meses → meses guardados (sin las filas).
+app.get('/cartera-piso/meses', async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    await ensureCarteraPisoSchema();
+    const { rows } = await pgPool.query(
+      `SELECT anio, mes, archivo, filas, subido_por AS "subidoPor", subido_en AS "subidoEn"
+       FROM cartera_piso_mes ORDER BY anio, mes`);
+    res.json(rows);
+  } catch (e) { console.error('❌ GET /cartera-piso/meses:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+// GET /cartera-piso/:anio/:mes → filas de la cartera de ese mes.
+app.get('/cartera-piso/:anio/:mes', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    await ensureCarteraPisoSchema();
+    const anio = parseInt(req.params.anio, 10), mes = parseInt(req.params.mes, 10);
+    const { rows } = await pgPool.query(
+      `SELECT dni, asesor, sede, tipo_cliente AS "tipoCliente", telefonos
+       FROM cartera_piso_cli WHERE anio = $1 AND mes = $2 ORDER BY id`, [anio, mes]);
+    res.json(rows);
+  } catch (e) { console.error('❌ GET /cartera-piso/:anio/:mes:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+// PUT /cartera-piso/:anio/:mes — reemplaza la cartera del mes.
+// Body: { archivo, clientes: [{ dni, asesor, sede, tipoCliente, telefonos }] }
+app.put('/cartera-piso/:anio/:mes', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const anio = parseInt(req.params.anio, 10), mes = parseInt(req.params.mes, 10);
+  const clientes = Array.isArray(req.body?.clientes) ? req.body.clientes : [];
+  if (!anio || !mes || mes < 1 || mes > 12) return res.status(400).json({ success: false, message: 'Mes inválido.' });
+  if (!clientes.length) return res.status(400).json({ success: false, message: 'La cartera no tiene filas.' });
+  const client = await pgPool.connect();
+  try {
+    await ensureCarteraPisoSchema();
+    const t = (v) => { const s = String(v ?? '').trim(); return s || null; };
+    await client.query('BEGIN');
+    await client.query('DELETE FROM cartera_piso_cli WHERE anio = $1 AND mes = $2', [anio, mes]);
+    const CHUNK = 2000;
+    for (let i = 0; i < clientes.length; i += CHUNK) {
+      const ch = clientes.slice(i, i + CHUNK);
+      await client.query(
+        `INSERT INTO cartera_piso_cli (anio, mes, dni, asesor, sede, tipo_cliente, telefonos)
+         SELECT $1, $2, * FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[])`,
+        [anio, mes, ch.map(c => t(c.dni)), ch.map(c => t(c.asesor)), ch.map(c => t(c.sede)),
+         ch.map(c => t(c.tipoCliente)), ch.map(c => t(c.telefonos))]);
+    }
+    const subidoPor = (req.usuario && (req.usuario.nombre || req.usuario.usuario)) || null;
+    await client.query(
+      `INSERT INTO cartera_piso_mes (anio, mes, archivo, filas, subido_por, subido_en) VALUES ($1,$2,$3,$4,$5, now())
+       ON CONFLICT (anio, mes) DO UPDATE SET archivo = $3, filas = $4, subido_por = $5, subido_en = now()`,
+      [anio, mes, t(req.body?.archivo), clientes.length, subidoPor]);
+    await client.query('COMMIT');
+    res.json({ success: true, filas: clientes.length });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    console.error('❌ PUT /cartera-piso:', e);
+    res.status(500).json({ success: false, message: 'No se pudo guardar la cartera.' });
+  } finally { client.release(); }
+});
+
+// DELETE /cartera-piso/:anio/:mes — quita la cartera guardada de ese mes.
+app.delete('/cartera-piso/:anio/:mes', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    await ensureCarteraPisoSchema();
+    const anio = parseInt(req.params.anio, 10), mes = parseInt(req.params.mes, 10);
+    await pgPool.query('DELETE FROM cartera_piso_cli WHERE anio = $1 AND mes = $2', [anio, mes]);
+    await pgPool.query('DELETE FROM cartera_piso_mes WHERE anio = $1 AND mes = $2', [anio, mes]);
+    res.json({ success: true });
+  } catch (e) { console.error('❌ DELETE /cartera-piso:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
 // ── Health ───────────────────────────────────────────────────────────────────
 app.get('/health', (_req, res) => res.json({
   ok: true, service: 'gestion-service', db: !!pgPool, ts: new Date().toISOString(),
