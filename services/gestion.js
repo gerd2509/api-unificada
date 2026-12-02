@@ -1867,4 +1867,191 @@ app.get('/health', (_req, res) => res.json({
   ok: true, service: 'gestion-service', db: !!pgPool, ts: new Date().toISOString(),
 }));
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 📲 NOTIFICACIONES PUSH — cronograma diario de reportes de las jefaturas Realzza
+// El SERVIDOR manda el aviso a cada hora de corte (hora Lima), así el celular suena
+// aunque la pantalla esté bloqueada, el navegador cerrado o la sesión vencida.
+// Claves VAPID: env VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY, o se generan una vez y se
+// guardan en la tabla push_config. Cada envío se "reclama" en push_envios (fecha, corte)
+// para que dos instancias (Render + Docker local) nunca manden el mismo aviso dos veces.
+// ─────────────────────────────────────────────────────────────────────────────
+const webpush = require('web-push');
+const PUSH_CORTES = [
+  { id: 'apertura', hora: '09:00', titulo: 'Apertura de tienda', cuerpo: 'Envía la gestión de Kommo: chats/leads pendientes por responder.' },
+  { id: 'h11', hora: '11:00', titulo: '11:00 a. m. · Video de exhibición', cuerpo: 'Envía el video de exhibición de la tienda.' },
+  { id: 'h12', hora: '12:00', titulo: '12:00 p. m. · Primer corte operativo', cuerpo: '5 reportes: gestión de Kommo, registro de llamadas, Marketplace, Kommo y avance de ventas.' },
+  { id: 'h15', hora: '15:00', titulo: '3:00 p. m. · Corte de mitad de tarde', cuerpo: '5 reportes: gestión de Kommo, registro de llamadas, Marketplace, Kommo y avance de ventas.' },
+  { id: 'h17', hora: '17:00', titulo: '5:00 p. m. · Corte previo al cierre + LIVE', cuerpo: '6 reportes: los 5 de siempre + transmisión LIVE por asesor (con constancia).' },
+  { id: 'h19', hora: '19:00', titulo: '7:00 p. m. · Último corte operativo', cuerpo: '5 reportes: gestión de Kommo, registro de llamadas, Marketplace, Kommo y avance de ventas.' },
+  { id: 'h20', hora: '20:00', titulo: '8:00 p. m. · Plantilla de cierre', cuerpo: 'Hora del cierre del día: llena y envía la plantilla de cierre.' },
+];
+const PUSH_FALTA_CIERRE = '20:30';
+let pushListo = false;
+let vapidPublica = '';
+
+async function ensurePush() {
+  if (!pgPool) throw new Error('Base de datos no configurada.');
+  if (pushListo) return;
+  await pgPool.query(`
+    CREATE TABLE IF NOT EXISTS push_config (clave TEXT PRIMARY KEY, valor TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS push_suscripciones (
+      id BIGSERIAL PRIMARY KEY,
+      endpoint TEXT NOT NULL UNIQUE, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
+      usuario TEXT, nombre TEXT, rol TEXT, tiendas TEXT[], user_agent TEXT,
+      creado_en TIMESTAMPTZ NOT NULL DEFAULT now(), ultimo_envio TIMESTAMPTZ, fallos INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS push_envios (
+      fecha DATE NOT NULL, corte TEXT NOT NULL, enviados INTEGER, creado_en TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (fecha, corte)
+    );
+  `);
+  let pub = process.env.VAPID_PUBLIC_KEY, priv = process.env.VAPID_PRIVATE_KEY;
+  if (!pub || !priv) {
+    const { rows } = await pgPool.query(`SELECT clave, valor FROM push_config WHERE clave IN ('vapid_publica','vapid_privada')`);
+    const m = Object.fromEntries(rows.map(r => [r.clave, r.valor]));
+    if (m.vapid_publica && m.vapid_privada) { pub = m.vapid_publica; priv = m.vapid_privada; }
+    else {
+      const k = webpush.generateVAPIDKeys();
+      await pgPool.query(`INSERT INTO push_config (clave, valor) VALUES ('vapid_publica',$1),('vapid_privada',$2) ON CONFLICT (clave) DO NOTHING`, [k.publicKey, k.privateKey]);
+      const r2 = await pgPool.query(`SELECT clave, valor FROM push_config WHERE clave IN ('vapid_publica','vapid_privada')`);
+      const m2 = Object.fromEntries(r2.rows.map(r => [r.clave, r.valor]));
+      pub = m2.vapid_publica; priv = m2.vapid_privada;
+    }
+  }
+  webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:soporte@leoncito.local', pub, priv);
+  vapidPublica = pub;
+  pushListo = true;
+}
+
+// Tiendas Realzza de un usuario (según sus sedes del token). Sin sede Realzza propia → las 3.
+function tiendasDeUsuario(u) {
+  const sedes = [].concat(u?.sedes || [], u?.sede || []).map(x => String(x || '').toLowerCase());
+  const t = new Set();
+  sedes.forEach(x => {
+    if (!x.includes('realzza')) return;
+    if (x.includes('piura')) t.add('REALZZA PIURA');
+    else if (x.includes('lima')) t.add('REALZZA LIMA');
+    else t.add('REALZZA');
+  });
+  return t.size ? [...t] : ['REALZZA', 'REALZZA PIURA', 'REALZZA LIMA'];
+}
+const NOMBRE_TIENDA = { 'REALZZA': 'Chiclayo', 'REALZZA PIURA': 'Piura', 'REALZZA LIMA': 'Lima' };
+
+/** Manda un aviso a una suscripción; si el navegador la dio de baja (404/410), se borra. */
+async function enviarPush(sub, payload) {
+  try {
+    await webpush.sendNotification({ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
+      JSON.stringify(payload), { TTL: 3600, urgency: 'high' });
+    await pgPool.query('UPDATE push_suscripciones SET ultimo_envio = now(), fallos = 0 WHERE id = $1', [sub.id]);
+    return true;
+  } catch (e) {
+    if (e.statusCode === 404 || e.statusCode === 410) await pgPool.query('DELETE FROM push_suscripciones WHERE id = $1', [sub.id]);
+    else await pgPool.query('UPDATE push_suscripciones SET fallos = fallos + 1 WHERE id = $1', [sub.id]);
+    console.warn('⚠️ push', e.statusCode || e.message);
+    return false;
+  }
+}
+
+// GET /push/clave-publica
+app.get('/push/clave-publica', async (_req, res) => {
+  try { await ensurePush(); res.json({ clave: vapidPublica }); }
+  catch (e) { console.error('❌ GET /push/clave-publica', e); res.status(500).json({ success: false, message: 'Push no disponible.' }); }
+});
+
+// POST /push/suscribir  { subscription: { endpoint, keys: { p256dh, auth } } }
+app.post('/push/suscribir', async (req, res) => {
+  try {
+    await ensurePush();
+    const sub = req.body?.subscription || req.body || {};
+    if (!sub.endpoint || !sub.keys?.p256dh || !sub.keys?.auth) return res.status(400).json({ success: false, message: 'Suscripción inválida.' });
+    const u = req.usuario || {};
+    await pgPool.query(`
+      INSERT INTO push_suscripciones (endpoint, p256dh, auth, usuario, nombre, rol, tiendas, user_agent)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+      ON CONFLICT (endpoint) DO UPDATE SET p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth, usuario = EXCLUDED.usuario,
+        nombre = EXCLUDED.nombre, rol = EXCLUDED.rol, tiendas = EXCLUDED.tiendas, user_agent = EXCLUDED.user_agent, fallos = 0`,
+      [sub.endpoint, sub.keys.p256dh, sub.keys.auth, u.usuario || null, u.nombre || null, u.rol || null,
+       tiendasDeUsuario(u), String(req.headers['user-agent'] || '').slice(0, 300)]);
+    res.json({ success: true });
+  } catch (e) { console.error('❌ POST /push/suscribir', e); res.status(500).json({ success: false, message: 'No se pudo activar los avisos.' }); }
+});
+
+// POST /push/desuscribir { endpoint }
+app.post('/push/desuscribir', async (req, res) => {
+  try {
+    await ensurePush();
+    if (req.body?.endpoint) await pgPool.query('DELETE FROM push_suscripciones WHERE endpoint = $1', [req.body.endpoint]);
+    res.json({ success: true });
+  } catch (e) { console.error('❌ POST /push/desuscribir', e); res.status(500).json({ success: false }); }
+});
+
+// POST /push/prueba { endpoint } — aviso de prueba a ESTE dispositivo.
+app.post('/push/prueba', async (req, res) => {
+  try {
+    await ensurePush();
+    const { rows } = await pgPool.query('SELECT * FROM push_suscripciones WHERE endpoint = $1', [req.body?.endpoint || '']);
+    if (!rows.length) return res.status(404).json({ success: false, message: 'Este dispositivo no tiene los avisos activados.' });
+    const ok = await enviarPush(rows[0], { title: '🔔 Prueba de aviso', body: 'Así te llegarán los recordatorios del cronograma de reportes.', tag: 'prueba', url: '/?aviso=panel' });
+    res.json({ success: ok, message: ok ? 'Aviso enviado.' : 'No se pudo enviar el aviso.' });
+  } catch (e) { console.error('❌ POST /push/prueba', e); res.status(500).json({ success: false, message: 'No se pudo enviar la prueba.' }); }
+});
+
+// GET /push/suscripciones — quiénes tienen activados los avisos (para el admin).
+app.get('/push/suscripciones', async (_req, res) => {
+  try {
+    await ensurePush();
+    const { rows } = await pgPool.query(`SELECT id, usuario, nombre, rol, tiendas, user_agent, creado_en, ultimo_envio, fallos
+      FROM push_suscripciones ORDER BY nombre NULLS LAST, creado_en`);
+    res.json(rows);
+  } catch (e) { console.error('❌ GET /push/suscripciones', e); res.status(500).json({ success: false }); }
+});
+
+/** Reclama un envío del día (true solo para la primera instancia que lo pide). */
+async function reclamarEnvio(fecha, corte) {
+  const r = await pgPool.query(`INSERT INTO push_envios (fecha, corte) VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING corte`, [fecha, corte]);
+  return r.rowCount > 0;
+}
+
+async function revisarCortesPush() {
+  if (!pgPool || process.env.PUSH_SCHEDULER === 'off') return;
+  try {
+    await ensurePush();
+    const t = ahoraLima();                      // { ts: 'aaaa-mm-dd HH:MM:SS', ... }
+    const fecha = t.ts.slice(0, 10);
+    const [hh, mm] = t.ts.slice(11, 16).split(':').map(Number);
+    const ahora = hh * 60 + mm;
+    const min = (h) => { const [a, b] = h.split(':').map(Number); return a * 60 + b; };
+    // Ventana de 5 min por si el servidor estaba reiniciando justo a la hora.
+    for (const c of PUSH_CORTES) {
+      const d = ahora - min(c.hora);
+      if (d < 0 || d >= 5) continue;
+      if (!(await reclamarEnvio(fecha, c.id))) continue;
+      const { rows } = await pgPool.query('SELECT * FROM push_suscripciones');
+      let n = 0;
+      for (const sub of rows) {
+        if (await enviarPush(sub, { title: `⏰ ${c.titulo}`, body: c.cuerpo, tag: 'crono-' + c.id, url: `/?aviso=${c.id}` })) n++;
+      }
+      await pgPool.query('UPDATE push_envios SET enviados = $3 WHERE fecha = $1 AND corte = $2', [fecha, c.id, n]);
+      console.log(`📲 push ${c.id} ${fecha}: ${n}/${rows.length}`);
+    }
+    // 8:30 p.m.: a quien le falte guardar la plantilla de cierre de alguna de sus tiendas.
+    const d = ahora - min(PUSH_FALTA_CIERRE);
+    if (d >= 0 && d < 5 && await reclamarEnvio(fecha, 'falta-cierre')) {
+      await ensureCierreDiarioSchema();
+      const hechos = new Set((await pgPool.query('SELECT tienda FROM cierre_diario_realzza WHERE fecha = $1', [fecha])).rows.map(r => r.tienda));
+      const { rows } = await pgPool.query('SELECT * FROM push_suscripciones');
+      let n = 0;
+      for (const sub of rows) {
+        const faltan = (sub.tiendas || []).filter(x => !hechos.has(x));
+        if (!faltan.length) continue;
+        const nombres = faltan.map(x => NOMBRE_TIENDA[x] || x).join(', ');
+        if (await enviarPush(sub, { title: '⚠️ Falta la plantilla de cierre', body: `Todavía no se guarda el cierre de hoy: ${nombres}.`, tag: 'crono-falta-cierre', url: '/?aviso=h20' })) n++;
+      }
+      await pgPool.query('UPDATE push_envios SET enviados = $3 WHERE fecha = $1 AND corte = $2', [fecha, 'falta-cierre', n]);
+    }
+  } catch (e) { console.error('❌ revisarCortesPush', e.message); }
+}
+setTimeout(revisarCortesPush, 15000);
+setInterval(revisarCortesPush, 60000);
+
 module.exports = app;   // (Unificado) sin listen: escucha el server.js unificado
