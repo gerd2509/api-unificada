@@ -1000,6 +1000,128 @@ app.post('/gestion-kommo/lead-match', async (req, res) => {
   }
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 📋 PLANTILLA DE CIERRE DIARIO — Realzza (Chiclayo/Piura/Lima)
+// Lo que la jefatura envía a las 8:00 p.m. Una fila por (fecha, tienda), upsert.
+// GET /cierre-diario/sugerido calcula los valores desde la BD para pre-llenar.
+// ─────────────────────────────────────────────────────────────────────────────
+const CD_CAMPOS = ['mkp_presupuesto', 'mkp_organico', 'kommos_dia', 'interesados_dia', 'clientes_hot',
+  'ventas_dia', 'monto_dia', 'unidades_mes', 'monto_mes', 'ticket_prom_mes'];
+let cdSchemaLista = false;
+async function ensureCierreDiarioSchema() {
+  if (!pgPool || cdSchemaLista) return;
+  await pgPool.query(`
+    CREATE TABLE IF NOT EXISTS cierre_diario_realzza (
+      id BIGSERIAL PRIMARY KEY,
+      fecha DATE NOT NULL,
+      tienda TEXT NOT NULL,
+      mkp_presupuesto INTEGER, mkp_organico INTEGER, kommos_dia INTEGER, interesados_dia INTEGER,
+      clientes_hot INTEGER, ventas_dia INTEGER, monto_dia NUMERIC(14,2), unidades_mes INTEGER,
+      monto_mes NUMERIC(14,2), ticket_prom_mes NUMERIC(14,2),
+      clientes_hot_detalle TEXT, observaciones TEXT,
+      sugerido JSONB,
+      registrado_por TEXT, creado_en TIMESTAMPTZ NOT NULL DEFAULT now(), actualizado_en TIMESTAMPTZ NOT NULL DEFAULT now(),
+      UNIQUE (fecha, tienda)
+    );
+  `);
+  cdSchemaLista = true;
+}
+function cdTienda(t) {
+  const x = String(t || '').trim().toUpperCase();
+  return x === 'REALZZA PIURA' || x === 'REALZZA LIMA' ? x : 'REALZZA';
+}
+// Condición SQL por tienda sobre gestion_kommo.sede y ventas_realzza.sede.
+function cdCondKommo(t) {
+  if (t === 'REALZZA PIURA') return `UPPER(COALESCE(sede,'')) LIKE '%PIURA%'`;
+  if (t === 'REALZZA LIMA') return `UPPER(COALESCE(sede,'')) LIKE '%LIMA%'`;
+  return `UPPER(COALESCE(sede,'')) NOT LIKE '%PIURA%' AND UPPER(COALESCE(sede,'')) NOT LIKE '%LIMA%'`;
+}
+function cdCondVentas(t) {
+  if (t === 'REALZZA PIURA') return `UPPER(COALESCE(sede,'')) LIKE '%PIURA%'`;
+  if (t === 'REALZZA LIMA') return `UPPER(COALESCE(sede,'')) LIKE '%LIMA%'`;
+  return `(UPPER(COALESCE(sede,'')) LIKE '%REALZZA STORE%' OR UPPER(COALESCE(sede,'')) LIKE '%CHICLAYO%')`;
+}
+const CD_VENTA_VALIDA = `UPPER(COALESCE(estado_venta,'')) NOT LIKE '%NOTA DE%' AND UPPER(COALESCE(estado_venta,'')) NOT LIKE '%INCAUTAC%'
+  AND UPPER(COALESCE(estado_venta,'')) NOT LIKE '%ANULAD%' AND COALESCE(monto_consolidado,0) > 0`;
+
+async function cdSugerido(fecha, tienda) {
+  const k = await pgPool.query(`
+    SELECT
+      COUNT(*) FILTER (WHERE UPPER(TRIM(COALESCE(market_place,''))) IN ('SI','SÍ') AND UPPER(TRIM(COALESCE(mk_presupuesto,''))) IN ('SI','SÍ'))::int AS mkp_presupuesto,
+      COUNT(*) FILTER (WHERE UPPER(TRIM(COALESCE(market_place,''))) IN ('SI','SÍ') AND UPPER(TRIM(COALESCE(mk_presupuesto,''))) NOT IN ('SI','SÍ'))::int AS mkp_organico,
+      COUNT(*) FILTER (WHERE UPPER(TRIM(COALESCE(market_place,''))) NOT IN ('SI','SÍ'))::int AS kommos_dia,
+      COUNT(*) FILTER (WHERE UPPER(TRIM(COALESCE(resultado_gestion,''))) = 'INTERESADO')::int AS interesados_dia
+    FROM gestion_kommo
+    WHERE UPPER(canal) = 'REALZZA' AND marca_temporal >= $1::date AND marca_temporal < ($1::date + 1) AND ${cdCondKommo(tienda)}`, [fecha]);
+  const v = await pgPool.query(`
+    SELECT
+      COUNT(*) FILTER (WHERE fecha_cv = $1::date)::int AS ventas_dia,
+      COALESCE(SUM(monto_consolidado) FILTER (WHERE fecha_cv = $1::date),0)::float AS monto_dia,
+      COUNT(*)::int AS unidades_mes,
+      COALESCE(SUM(monto_consolidado),0)::float AS monto_mes
+    FROM ventas_realzza
+    WHERE fecha_cv >= date_trunc('month', $1::date) AND fecha_cv <= $1::date AND ${CD_VENTA_VALIDA} AND ${cdCondVentas(tienda)}`, [fecha]);
+  const r = { ...k.rows[0], ...v.rows[0] };
+  r.ticket_prom_mes = r.unidades_mes ? Math.round((r.monto_mes / r.unidades_mes) * 100) / 100 : 0;
+  r.clientes_hot = null;
+  return r;
+}
+
+// GET /cierre-diario/sugerido?fecha=aaaa-mm-dd&tienda=
+app.get('/cierre-diario/sugerido', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    const fecha = String(req.query.fecha || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return res.status(400).json({ success: false, message: 'fecha (aaaa-mm-dd) es obligatoria.' });
+    await ensureGestionKommoSchema();
+    res.json(await cdSugerido(fecha, cdTienda(req.query.tienda)));
+  } catch (e) { console.error('❌ GET /cierre-diario/sugerido', e); res.status(500).json({ success: false, message: 'No se pudo calcular el cierre sugerido.' }); }
+});
+
+// GET /cierre-diario?desde=&hasta=&tienda=  → cierres guardados (historial)
+app.get('/cierre-diario', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    await ensureCierreDiarioSchema();
+    const cond = []; const params = [];
+    if (req.query.desde) { params.push(String(req.query.desde).slice(0, 10)); cond.push(`fecha >= $${params.length}`); }
+    if (req.query.hasta) { params.push(String(req.query.hasta).slice(0, 10)); cond.push(`fecha <= $${params.length}`); }
+    if (req.query.tienda) { params.push(cdTienda(req.query.tienda)); cond.push(`tienda = $${params.length}`); }
+    const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
+    const { rows } = await pgPool.query(`
+      SELECT id, to_char(fecha,'YYYY-MM-DD') AS fecha, tienda, ${CD_CAMPOS.join(', ')}, clientes_hot_detalle, observaciones,
+             sugerido, registrado_por, creado_en, actualizado_en
+      FROM cierre_diario_realzza ${where} ORDER BY fecha DESC, tienda`, params);
+    rows.forEach(r => ['monto_dia', 'monto_mes', 'ticket_prom_mes'].forEach(c => { if (r[c] != null) r[c] = Number(r[c]); }));
+    res.json(rows);
+  } catch (e) { console.error('❌ GET /cierre-diario', e); res.status(500).json({ success: false, message: 'No se pudieron obtener los cierres.' }); }
+});
+
+// POST /cierre-diario — guarda (o reemplaza) el cierre del día de una tienda.
+app.post('/cierre-diario', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    await ensureCierreDiarioSchema();
+    const b = req.body || {};
+    const fecha = String(b.fecha || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return res.status(400).json({ success: false, message: 'fecha (aaaa-mm-dd) es obligatoria.' });
+    const tienda = cdTienda(b.tienda);
+    const num = (v) => v === '' || v === null || v === undefined || isNaN(Number(v)) ? null : Number(v);
+    const vals = CD_CAMPOS.map(c => num(b[c]));
+    const quien = (req.usuario && (req.usuario.nombre || req.usuario.usuario)) || b.registrado_por || null;
+    const cols = ['fecha', 'tienda', ...CD_CAMPOS, 'clientes_hot_detalle', 'observaciones', 'sugerido', 'registrado_por'];
+    const params = [fecha, tienda, ...vals, b.clientes_hot_detalle || null, b.observaciones || null,
+      b.sugerido ? JSON.stringify(b.sugerido) : null, quien];
+    const ph = cols.map((_, i) => `$${i + 1}`).join(',');
+    const upd = cols.slice(2).map(c => `${c} = EXCLUDED.${c}`).join(', ');
+    const { rows } = await pgPool.query(`
+      INSERT INTO cierre_diario_realzza (${cols.join(',')}) VALUES (${ph})
+      ON CONFLICT (fecha, tienda) DO UPDATE SET ${upd}, actualizado_en = now()
+      RETURNING id`, params);
+    res.json({ success: true, id: rows[0].id });
+  } catch (e) { console.error('❌ POST /cierre-diario', e); res.status(500).json({ success: false, message: 'No se pudo guardar el cierre.' }); }
+});
+
 // GET /gestion-kommo/embudo-mp?desde=&hasta=&tienda=
 // Embudo de MARKET PLACE Realzza: cada registro KOMMO con MARKET PLACE = SI en el rango
 // (por día de registro) + su presupuesto (MK - PRESUPUESTO), resultado y — si el cliente
