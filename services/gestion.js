@@ -1107,7 +1107,12 @@ app.post('/cierre-diario', async (req, res) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return res.status(400).json({ success: false, message: 'fecha (aaaa-mm-dd) es obligatoria.' });
     const tienda = cdTienda(b.tienda);
     const num = (v) => v === '' || v === null || v === undefined || isNaN(Number(v)) ? null : Number(v);
-    const vals = CD_CAMPOS.map(c => num(b[c]));
+    // Los datos del SISTEMA se recalculan aquí (no se pueden editar desde fuera); solo
+    // clientes_hot (y los textos) vienen de lo que llena la jefatura.
+    await ensureGestionKommoSchema();
+    const sis = await cdSugerido(fecha, tienda);
+    const vals = CD_CAMPOS.map(c => c === 'clientes_hot' ? num(b[c]) : num(sis[c]));
+    b.sugerido = sis;
     const quien = (req.usuario && (req.usuario.nombre || req.usuario.usuario)) || b.registrado_por || null;
     const cols = ['fecha', 'tienda', ...CD_CAMPOS, 'clientes_hot_detalle', 'observaciones', 'sugerido', 'registrado_por'];
     const params = [fecha, tienda, ...vals, b.clientes_hot_detalle || null, b.observaciones || null,
