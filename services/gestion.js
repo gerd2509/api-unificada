@@ -1108,10 +1108,12 @@ app.post('/cierre-diario', async (req, res) => {
     const tienda = cdTienda(b.tienda);
     const num = (v) => v === '' || v === null || v === undefined || isNaN(Number(v)) ? null : Number(v);
     // Los datos del SISTEMA se recalculan aquí (no se pueden editar desde fuera); solo
-    // clientes_hot (y los textos) vienen de lo que llena la jefatura.
+    // clientes_hot, el cierre del día (ventas/monto) y los textos vienen de la jefatura.
     await ensureGestionKommoSchema();
     const sis = await cdSugerido(fecha, tienda);
-    const vals = CD_CAMPOS.map(c => c === 'clientes_hot' ? num(b[c]) : num(sis[c]));
+    // Editables por la jefatura: clientes HOT y el cierre del día (ventas y S/).
+    const EDITABLES = ['clientes_hot', 'ventas_dia', 'monto_dia'];
+    const vals = CD_CAMPOS.map(c => EDITABLES.includes(c) ? num(b[c]) : num(sis[c]));
     b.sugerido = sis;
     const quien = (req.usuario && (req.usuario.nombre || req.usuario.usuario)) || b.registrado_por || null;
     const cols = ['fecha', 'tienda', ...CD_CAMPOS, 'clientes_hot_detalle', 'observaciones', 'sugerido', 'registrado_por'];
