@@ -1129,6 +1129,36 @@ app.post('/cierre-diario', async (req, res) => {
   } catch (e) { console.error('❌ POST /cierre-diario', e); res.status(500).json({ success: false, message: 'No se pudo guardar el cierre.' }); }
 });
 
+// POST /cronograma/marcas — los checks del cronograma diario de reportes de la jefatura
+// (antes solo quedaban en el navegador). Body: { fecha, marcas: [{ corte, item, hecho }] }.
+// Quién marca sale de la sesión (JWT), nunca del body. Lo lee Pulso comercial.
+app.post('/cronograma/marcas', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const u = req.usuario || {};
+  const usuario = String(u.usuario || '').trim();
+  const fecha = String(req.body?.fecha || '').slice(0, 10);
+  const marcas = Array.isArray(req.body?.marcas) ? req.body.marcas.slice(0, 60) : [];
+  if (!usuario || !/^\d{4}-\d{2}-\d{2}$/.test(fecha) || !marcas.length) return res.status(400).json({ success: false, message: 'Solicitud inválida.' });
+  try {
+    for (const m of marcas) {
+      const corte = String(m.corte || '').slice(0, 20);
+      const item = parseInt(m.item, 10);
+      if (!corte || !(item >= 0 && item < 20)) continue;
+      await pgPool.query(
+        `INSERT INTO cronograma_realzza_marcas (fecha, usuario, nombre, sede, corte, item, hecho, marcado_en)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+         ON CONFLICT (fecha, usuario, corte, item) DO UPDATE
+           SET hecho = EXCLUDED.hecho,
+               marcado_en = CASE WHEN cronograma_realzza_marcas.hecho = EXCLUDED.hecho THEN cronograma_realzza_marcas.marcado_en ELSE now() END`,
+        [fecha, usuario, u.nombre || null, u.sede || null, corte, item, m.hecho !== false]);
+    }
+    res.json({ success: true });
+  } catch (e) {
+    if (e.code === '42P01') return res.json({ success: true, guardado: false });   // tabla aún no creada
+    console.error('❌ POST /cronograma/marcas:', e.message); res.status(500).json({ success: false, message: 'No se pudo guardar.' });
+  }
+});
+
 // GET /gestion-kommo/embudo-mp?desde=&hasta=&tienda=
 // Embudo de MARKET PLACE Realzza: cada registro KOMMO con MARKET PLACE = SI en el rango
 // (por día de registro) + su presupuesto (MK - PRESUPUESTO), resultado y — si el cliente
