@@ -878,8 +878,9 @@ app.post('/gestion-kommo', async (req, res) => {
   if (canal !== 'LEONCITO' && canal !== 'REALZZA') {
     return res.status(400).json({ success: false, message: 'canal debe ser LEONCITO o REALZZA.' });
   }
-  if (!b.asesor || !b.dni_cliente || !b.estado_gestion) {
-    return res.status(400).json({ success: false, message: 'Faltan campos obligatorios (asesor, dni_cliente, estado_gestion).' });
+  // DNI o celular: basta con uno (en Kommo / Market Place el cliente muchas veces no da DNI).
+  if (!b.asesor || (!b.dni_cliente && !b.celular_gestionado) || !b.estado_gestion) {
+    return res.status(400).json({ success: false, message: 'Faltan campos obligatorios (asesor, DNI o celular, estado_gestion).' });
   }
   try {
     await ensureGestionKommoSchema();
