@@ -1877,13 +1877,15 @@ app.get('/health', (_req, res) => res.json({
 // ─────────────────────────────────────────────────────────────────────────────
 const webpush = require('web-push');
 const PUSH_CORTES = [
-  { id: 'apertura', hora: '09:00', titulo: 'Apertura de tienda', cuerpo: 'Envía la gestión de Kommo: chats/leads pendientes por responder.' },
-  { id: 'h11', hora: '11:00', titulo: '11:00 a. m. · Video de exhibición', cuerpo: 'Envía el video de exhibición de la tienda.' },
+  { id: 'apertura', hora: '09:00', titulo: 'Apertura de tienda', cuerpo: '4 reportes: foto de apertura, CAP de tienda, reunión con el equipo / inventario y gestión de Kommo (chats/leads pendientes).' },
+  // Video de exhibición: Chiclayo y Piura a las 11:00, Lima a las 11:30 (solo a quien ve Lima).
+  { id: 'h11', hora: '11:00', titulo: '11:00 a. m. · Video de exhibición', cuerpo: 'Envía el video de exhibición de la tienda (Chiclayo y Piura).', tiendas: ['REALZZA', 'REALZZA PIURA'] },
+  { id: 'h11-lima', hora: '11:30', titulo: '11:30 a. m. · Video de exhibición', cuerpo: 'Envía el video de exhibición de la tienda (Lima).', tiendas: ['REALZZA LIMA'], aviso: 'h11' },
   { id: 'h12', hora: '12:00', titulo: '12:00 p. m. · Primer corte operativo', cuerpo: '5 reportes: gestión de Kommo, registro de llamadas, Marketplace, Kommo y avance de ventas.' },
   { id: 'h15', hora: '15:00', titulo: '3:00 p. m. · Corte de mitad de tarde', cuerpo: '5 reportes: gestión de Kommo, registro de llamadas, Marketplace, Kommo y avance de ventas.' },
   { id: 'h17', hora: '17:00', titulo: '5:00 p. m. · Corte previo al cierre + LIVE', cuerpo: '6 reportes: los 5 de siempre + transmisión LIVE por asesor (con constancia).' },
   { id: 'h19', hora: '19:00', titulo: '7:00 p. m. · Último corte operativo', cuerpo: '5 reportes: gestión de Kommo, registro de llamadas, Marketplace, Kommo y avance de ventas.' },
-  { id: 'h20', hora: '20:00', titulo: '8:00 p. m. · Plantilla de cierre', cuerpo: 'Hora del cierre del día: llena y envía la plantilla de cierre.' },
+  { id: 'h20', hora: '20:00', titulo: '8:00 p. m. · Cierre del día', cuerpo: '3 reportes: foto de salida de cierre de tienda, cierre de las ventas del día y plantilla de cierre completa.' },
 ];
 const PUSH_FALTA_CIERRE = '20:30';
 let pushListo = false;
@@ -2029,7 +2031,9 @@ async function revisarCortesPush() {
       const { rows } = await pgPool.query('SELECT * FROM push_suscripciones');
       let n = 0;
       for (const sub of rows) {
-        if (await enviarPush(sub, { title: `⏰ ${c.titulo}`, body: c.cuerpo, tag: 'crono-' + c.id, url: `/?aviso=${c.id}` })) n++;
+        // Cortes con hora distinta por tienda: solo a quien tiene alguna de esas tiendas.
+        if (c.tiendas && !(sub.tiendas || []).some(x => c.tiendas.includes(x))) continue;
+        if (await enviarPush(sub, { title: `⏰ ${c.titulo}`, body: c.cuerpo, tag: 'crono-' + c.id, url: `/?aviso=${c.aviso || c.id}` })) n++;
       }
       await pgPool.query('UPDATE push_envios SET enviados = $3 WHERE fecha = $1 AND corte = $2', [fecha, c.id, n]);
       console.log(`📲 push ${c.id} ${fecha}: ${n}/${rows.length}`);
