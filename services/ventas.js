@@ -2174,14 +2174,14 @@ function registrarLeads(canal, ruta) {
   // Piura/Lima) una tras otra, con los totales sumados. Si una cuenta falla, las demás
   // siguen y el error queda en resultado.errores.
   async function ejecutarSyncKommo(anio, mes, completo, cargadoPor) {
-    let filas = 0, insertados = 0, actualizados = 0, incremental = true;
+    let filas = 0, insertados = 0, actualizados = 0, eliminados = 0, incremental = true;
     const errores = [];
     for (const k of KOMMO_CUENTAS) {
       if (!kommoCuentaConfigurada(k)) continue;
       try {
         const r = await kommoCuentaCtx.run(k, () => ejecutarSyncKommoCuenta(k, anio, mes, completo,
           k.cuenta === 'CIX' ? cargadoPor : k.marca, { filas, insertados, actualizados }));
-        filas += r.filas; insertados += r.insertados; actualizados += r.actualizados;
+        filas += r.filas; insertados += r.insertados; actualizados += r.actualizados; eliminados += r.eliminados || 0;
         incremental = incremental && r.incremental;
       } catch (e) {
         console.error(`❌ Sync Kommo ${k.nombre}:`, e);
@@ -2189,7 +2189,7 @@ function registrarLeads(canal, ruta) {
         if (k.cuenta === 'CIX') throw e;   // la cuenta principal falla → el sync falla (como antes)
       }
     }
-    return { filas, insertados, actualizados, incremental, ...(errores.length ? { errores } : {}) };
+    return { filas, insertados, actualizados, eliminados, incremental, ...(errores.length ? { errores } : {}) };
   }
   async function ejecutarSyncKommoCuenta(k, anio, mes, completo, cargadoPor, previo) {
     const ahoraUnix = Math.floor(Date.now() / 1000);
@@ -2198,7 +2198,7 @@ function registrarLeads(canal, ruta) {
     const desdeUnix = ultimoSyncUnix ? Math.max(0, ultimoSyncUnix - MARGEN_SEG) : null;
 
     const mapas = await kommoMapas();
-    let totalFilas = 0, insertados = 0, actualizados = 0;
+    let totalFilas = 0, insertados = 0, actualizados = 0, eliminados = 0;
 
     await kommoListarLeads(desdeUnix, ahoraUnix, async (lote) => {
       const rows = lote.map(l => {
@@ -2255,6 +2255,18 @@ function registrarLeads(canal, ruta) {
       await remapear('embudo', 'pipeline_id', mapas.embudos);
       await remapear('estado', 'status_id', mapas.estados);
       await remapear('responsable', 'responsible_user_id', mapas.usuarios);
+      // Embudo ELIMINADO en Kommo: sus leads ya no existen allá, pero un sync incremental
+      // nunca se entera (no vuelven a aparecer). Se borran de la base los leads de esta
+      // cuenta cuyo embudo ya no está en la lista actual de Kommo. Solo si la lista llegó
+      // con datos (si Kommo respondió vacío por un error, no se toca nada). Los leads sin
+      // pipeline_id (cargas antiguas por Excel) no se tocan.
+      if (mapas.embudos.size) {
+        const del = await client.query(
+          `DELETE FROM ${c.tabla} WHERE cuenta = $1 AND pipeline_id IS NOT NULL AND NOT (pipeline_id = ANY($2::bigint[]))`,
+          [k.cuenta, [...mapas.embudos.keys()]]);
+        eliminados = del.rowCount || 0;
+        if (eliminados) console.log(`🧹 Kommo ${k.nombre}: ${eliminados} leads de embudos eliminados en Kommo`);
+      }
       // Se registra SIEMPRE (incluso con 0 filas) con el momento en que arrancó
       // este sync como marca de tiempo — así el próximo sync incremental sabe
       // desde dónde partir, sin importar si hubo cambios esta vez o no.
@@ -2262,7 +2274,7 @@ function registrarLeads(canal, ruta) {
         `INSERT INTO ${c.cargas} (cargado_por, archivo, filas, insertados, actualizados, creado_en) VALUES ($1,$2,$3,$4,$5, to_timestamp($6))`,
         [cargadoPor, `Kommo API ${k.cuenta === 'CIX' ? '' : k.nombre + ' '}${anio}-${String(mes).padStart(2, '0')}${desdeUnix ? ' (incremental)' : ' (completo)'}`, totalFilas, insertados, actualizados, ahoraUnix]);
     } finally { client.release(); }
-    return { filas: totalFilas, insertados, actualizados, incremental: !!desdeUnix };
+    return { filas: totalFilas, insertados, actualizados, eliminados, incremental: !!desdeUnix };
   }
 
   // POST /{ruta}/sync-kommo?anio=&mes=&completo= — DISPARA la sincronización en
