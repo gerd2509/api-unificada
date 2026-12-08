@@ -1196,17 +1196,31 @@ app.get('/gestion-kommo/embudo-mp', async (req, res) => {
           AND COALESCE(monto_consolidado,0) > 0
           AND regexp_replace(COALESCE(doc_identidad,''), '\\D', '', 'g') IN (SELECT dni_n FROM g WHERE dni_n <> '')
       )
-      SELECT g.id, to_char(g.marca_temporal,'YYYY-MM-DD') AS fecha, to_char(g.marca_temporal,'HH24:MI') AS hora,
-             g.asesor, g.sede, g.dni_n AS dni, g.nombre_cliente, g.celular_gestionado, g.tipo_cliente,
-             g.estado_gestion, g.resultado_gestion, g.mk_presupuesto, g.producto_interes, g.motivo_no_cierre,
-             vv.codigo_cv, to_char(vv.fecha_cv,'YYYY-MM-DD') AS fecha_venta, vv.monto_consolidado::float AS monto_venta,
-             vv.productos AS productos_venta, vv.sede AS sede_venta, vv.vendedor AS vendedor_venta
-      FROM g
-      LEFT JOIN LATERAL (
-        SELECT * FROM v WHERE g.dni_n <> '' AND v.dni_n = g.dni_n AND v.fecha_cv >= g.marca_temporal::date
-        ORDER BY v.fecha_cv, v.codigo_cv LIMIT 1
-      ) vv ON true
-      ORDER BY g.marca_temporal`;
+      , x AS (
+        SELECT g.*, vv.codigo_cv, vv.fecha_cv, vv.monto_consolidado, vv.productos, vv.sede AS v_sede, vv.vendedor AS v_vendedor,
+               -- Una venta se atribuye a UN solo registro: el INTERESADO más cercano antes de la
+               -- venta (si ninguno fue interesado, el último registro). Así no se duplica cuando el
+               -- mismo cliente tiene varios registros (otro asesor, otro día, reingreso).
+               ROW_NUMBER() OVER (PARTITION BY vv.codigo_cv
+                 ORDER BY (UPPER(TRIM(COALESCE(g.resultado_gestion,''))) = 'INTERESADO') DESC,
+                          g.marca_temporal DESC, g.id DESC) AS rn_cv
+        FROM g
+        LEFT JOIN LATERAL (
+          SELECT * FROM v WHERE g.dni_n <> '' AND v.dni_n = g.dni_n AND v.fecha_cv >= g.marca_temporal::date
+          ORDER BY v.fecha_cv, v.codigo_cv LIMIT 1
+        ) vv ON true
+      )
+      SELECT x.id, to_char(x.marca_temporal,'YYYY-MM-DD') AS fecha, to_char(x.marca_temporal,'HH24:MI') AS hora,
+             x.asesor, x.sede, x.dni_n AS dni, x.nombre_cliente, x.celular_gestionado, x.tipo_cliente,
+             x.estado_gestion, x.resultado_gestion, x.mk_presupuesto, x.producto_interes, x.motivo_no_cierre,
+             CASE WHEN x.rn_cv = 1 THEN x.codigo_cv END AS codigo_cv,
+             CASE WHEN x.rn_cv = 1 THEN to_char(x.fecha_cv,'YYYY-MM-DD') END AS fecha_venta,
+             CASE WHEN x.rn_cv = 1 THEN x.monto_consolidado::float END AS monto_venta,
+             CASE WHEN x.rn_cv = 1 THEN x.productos END AS productos_venta,
+             CASE WHEN x.rn_cv = 1 THEN x.v_sede END AS sede_venta,
+             CASE WHEN x.rn_cv = 1 THEN x.v_vendedor END AS vendedor_venta
+      FROM x
+      ORDER BY x.marca_temporal, x.id`;
     const { rows } = await pgPool.query(sql, params);
     res.json(rows);
   } catch (e) {
