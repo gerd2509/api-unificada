@@ -89,6 +89,12 @@ async function ensurePerfIndexes() {
     // tabla en vez de Index Scan. Con más sedes (Piura/Lima) y más usuarios esto se agrava.
     [`ix_gc_marca_dia`,  `gestion_call`,    `((marca_temporal::date))`],
     [`ix_grz_marca_dia`, `gestion_realzza`, `((marca_temporal::date))`],
+    // Filtro por vendedor (Mi Panel, ventas por canal): sin índice, `vendedor ILIKE $1`
+    // recorría las ~270k ventas (2-5 s). Se filtra con UPPER(TRIM(vendedor)) = ... (exacto).
+    [`ix_ventas_vend_up`, `ventas`, `((UPPER(TRIM(vendedor))))`],
+    // `(anio_cv,mes_cv) = X OR (anio_af,mes_af) = X`: con este índice el OR se resuelve
+    // con dos índices (BitmapOr) en vez de un Seq Scan de toda la tabla.
+    [`ix_ventas_anio_mes_af`, `ventas`, `(anio_af, mes_af)`],
   ];
   for (const [name, tabla, expr] of idx) {
     try { await pgPool.query(`CREATE INDEX IF NOT EXISTS ${name} ON ${tabla} ${expr}`); }
@@ -369,7 +375,7 @@ app.get('/ventas', async (req, res) => {
       if (keys.length) { params.push(keys); cond.push(`regexp_replace(regexp_replace(lower(translate(sede,'ñÑ','nn')),'[^a-z0-9]','','g'),'^sederelenor','') = ANY($${params.length})`); }
     }
     // Filtro por vendedor (exacto, sin distinguir mayúsculas) → usado por "Mi Panel".
-    if (req.query.vendedor) { params.push(String(req.query.vendedor).trim()); cond.push(`vendedor ILIKE $${params.length}`); }
+    if (req.query.vendedor) { params.push(String(req.query.vendedor).trim()); cond.push(`UPPER(TRIM(vendedor)) = UPPER($${params.length})`); }
     const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
     const key = `ventas|${anio}|${mes}|${req.query.sede || ''}|${req.query.sedekeys || ''}|${req.query.vendedor || ''}`;
     const rows = await cached(key, req.query.fresh, async () =>
@@ -684,7 +690,7 @@ function registrarCanal(canal, ruta) {
         cond.push(`((${px}anio_cv = $${pa} AND ${px}mes_cv = $${pm}) OR (${afA} = $${pa} AND ${afM} = $${pm}))`);
       } else if (anio) { params.push(anio); cond.push(`${px}anio_cv = $${params.length}`); }
       if (req.query.sede)     { params.push(`%${String(req.query.sede)}%`); cond.push(`${px}sede ILIKE $${params.length}`); }
-      if (req.query.vendedor) { params.push(String(req.query.vendedor).trim()); cond.push(`${vendCol} ILIKE $${params.length}`); }
+      if (req.query.vendedor) { params.push(String(req.query.vendedor).trim()); cond.push(`UPPER(TRIM(${vendCol})) = UPPER($${params.length})`); }
       const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
 
       // Realzza (joinAfect): sin_derivacion y tipo_base se calculan EN VIVO cruzando
@@ -1040,9 +1046,15 @@ const ATRIB_FROM_RZ = `
   LEFT JOIN ventas_realzza vr ON vr.codigo_cv = v.codigo_cv
   ${MARGEN_JOIN}`;
 
+// Una sola vez por proceso: ALTER TABLE ... ADD COLUMN IF NOT EXISTS pide un lock
+// EXCLUSIVO de la tabla aunque la columna ya exista. Corriendo en cada petición hacía
+// cola detrás de las lecturas largas y bloqueaba a todas las demás (hasta ~40 s).
+let atribRealzzaLista = false;
 async function ensureAtribRealzza() {
+  if (atribRealzzaLista) return;
   await ensureCanalSchema('realzza');   // asegura la tabla ventas_realzza
   await pgPool.query(`ALTER TABLE ventas_realzza ADD COLUMN IF NOT EXISTS asesor_manual BOOLEAN NOT NULL DEFAULT false`);
+  atribRealzzaLista = true;
 }
 
 // POST /ventas-realzza/cruzar?anio=&mes= — llena el TipoBase VACÍO desde la última
@@ -1214,9 +1226,12 @@ function normSede(s) {
   if (u.includes('LAMBAYEQUE')) return 'LAMBAYEQUE';
   return u;
 }
+let atribSedesLista = false;   // mismo motivo que ensureAtribRealzza: DDL una sola vez
 async function ensureAtribSedes() {
+  if (atribSedesLista) return;
   await pgPool.query(`ALTER TABLE ventas ADD COLUMN IF NOT EXISTS atrib_fuente_sede TEXT`);
   await pgPool.query(`ALTER TABLE ventas ADD COLUMN IF NOT EXISTS atrib_sede_manual BOOLEAN NOT NULL DEFAULT false`);
+  atribSedesLista = true;
 }
 // LATERAL: derivación (tabla gestion_sedes_deriv) del DNI en esa sede. El espejo se
 // llena con POST /gestion-sedes-deriv/sync (botón "Sincronizar formulario" en la UI).
@@ -2873,6 +2888,23 @@ app.get('/margen-ventas/estado', async (req, res) => {
   }
 });
 
+// Filtro anio/mes sobre margen_ventas.fecha como RANGO (usa ix_margen_fecha). Antes era
+// EXTRACT(YEAR/MONTH FROM fecha) = x, que obliga a leer la tabla entera (~4 s por año).
+// Solo mes sin año → se mantiene EXTRACT (no hay rango posible).
+function rangoFechaMargen(q, params, cond) {
+  const anio = q.anio ? parseInt(q.anio, 10) : null;
+  const mes = q.mes ? parseInt(q.mes, 10) : null;
+  if (anio && mes) {
+    params.push(anio); const pa = params.length; params.push(mes); const pm = params.length;
+    cond.push(`fecha >= make_date($${pa}, $${pm}, 1) AND fecha < make_date($${pa}, $${pm}, 1) + INTERVAL '1 month'`);
+  } else if (anio) {
+    params.push(anio); const pa = params.length;
+    cond.push(`fecha >= make_date($${pa}, 1, 1) AND fecha < make_date($${pa} + 1, 1, 1)`);
+  } else if (mes) {
+    params.push(mes); cond.push(`EXTRACT(MONTH FROM fecha) = $${params.length}`);
+  }
+}
+
 app.get('/margen-ventas', async (req, res) => {
   res.set('Cache-Control', 'no-store');
   if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
@@ -2880,8 +2912,7 @@ app.get('/margen-ventas', async (req, res) => {
     await ensureMargenSchema();
     const cond = [];
     const params = [];
-    if (req.query.anio) { params.push(parseInt(req.query.anio, 10)); cond.push(`EXTRACT(YEAR FROM fecha) = $${params.length}`); }
-    if (req.query.mes)  { params.push(parseInt(req.query.mes, 10));  cond.push(`EXTRACT(MONTH FROM fecha) = $${params.length}`); }
+    rangoFechaMargen(req.query, params, cond);
     if (req.query.sede) { params.push(`%${String(req.query.sede)}%`); cond.push(`sede ILIKE $${params.length}`); }
     // Filtro por claves de sede normalizadas (igual que /ventas). margen_ventas.sede viene
     // SIN el prefijo 'SEDE RELENOR' (p. ej. 'FERREÑAFE'); la normalización lo cubre igual.
@@ -3312,8 +3343,7 @@ app.get('/margen-linea-sede', async (req, res) => {
   try {
     await ensureMargenSchema();
     const cond = [], params = [];
-    if (req.query.anio) { params.push(parseInt(req.query.anio, 10)); cond.push(`EXTRACT(YEAR FROM fecha) = $${params.length}`); }
-    if (req.query.mes)  { params.push(parseInt(req.query.mes, 10));  cond.push(`EXTRACT(MONTH FROM fecha) = $${params.length}`); }
+    rangoFechaMargen(req.query, params, cond);
     if (req.query.dia)  { params.push(parseInt(req.query.dia, 10));  cond.push(`EXTRACT(DAY FROM fecha) <= $${params.length}`); }
     const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
     const rows = await cached(`margen-linea-sede|${req.query.anio || ''}|${req.query.mes || ''}|${req.query.dia || ''}`, req.query.fresh, async () =>
