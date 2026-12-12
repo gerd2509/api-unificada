@@ -2437,7 +2437,7 @@ function registrarLeads(canal, ruta) {
       const tienda = canal === 'realzza' ? tiendaRzParam(req.query.tienda) : '';
       const filtroTienda = leadsTiendaSQL(tienda);
       const { rows } = await pgPool.query(
-        `SELECT id, nombre_lead, responsable, modificado_por FROM ${c.tabla} WHERE anio_cr = $1 AND mes_cr = $2 ${filtroTienda}`,
+        `SELECT id, nombre_lead, responsable, modificado_por, dia_cr FROM ${c.tabla} WHERE anio_cr = $1 AND mes_cr = $2 ${filtroTienda}`,
         [anio, mes]);
       res.json(rows);
     } catch (error) {
