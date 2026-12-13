@@ -2190,9 +2190,31 @@ app.get('/eval-vendedor', async (req, res) => {
         WHERE marca_temporal >= make_date($1,$2,1) AND marca_temporal < make_date($1,$2,1) + interval '1 month'
         GROUP BY 1`, [anio, mes]);
     } catch (_) { /* tabla aún no creada en este entorno */ }
+    // Conversión REAL por DNI: clientes (DNI único) que el asesor marcó INTERESADO en el mes
+    // y que compraron en Realzza (cualquier vendedor/producto) desde ese día hasta +31 días,
+    // sin contar ventas anuladas dentro del mismo mes. Usa ix_ventas_docid_norm.
+    const cv = await pgPool.query(`
+      WITH ints AS (
+        SELECT UPPER(TRIM(asesor)) AS vendedor, regexp_replace(dni_cliente,'\\D','','g') AS dni,
+               MIN(marca_temporal::date) AS f
+        FROM gestion_kommo
+        WHERE UPPER(COALESCE(canal,'')) = 'REALZZA' AND UPPER(TRIM(COALESCE(resultado_gestion,''))) = 'INTERESADO'
+          AND marca_temporal >= make_date($1,$2,1) AND marca_temporal < make_date($1,$2,1) + interval '1 month'
+          AND length(regexp_replace(COALESCE(dni_cliente,''),'\\D','','g')) >= 8
+        GROUP BY 1, 2
+      )
+      SELECT i.vendedor, COUNT(*)::int AS int_dni,
+        COUNT(*) FILTER (WHERE EXISTS (
+          SELECT 1 FROM ventas v
+          WHERE regexp_replace(v.doc_identidad,'\\D','','g') = i.dni AND v.sede ILIKE '%REALZZA%'
+            AND v.fecha_cv >= i.f AND v.fecha_cv <= i.f + 31
+            AND NOT (UPPER(COALESCE(v.estado_venta,'')) ~ '(NOTA DE|INCAUTAC|ANULAD|ERROR DEL SISTEMA|MORAS MAL COBRADAS)'
+                     AND v.anio_af = v.anio_cv AND v.mes_af = v.mes_cv)))::int AS compraron
+      FROM ints i GROUP BY 1`, [anio, mes]);
     const embudo = {};
-    for (const r of km.rows) embudo[r.vendedor] = { kommo: r.kommo, mp: r.mp, interesados: r.interesados, dias_activos: r.dias_activos, llamadas: 0 };
-    for (const r of gr.rows) (embudo[r.vendedor] = embudo[r.vendedor] || { kommo: 0, mp: 0, interesados: 0, dias_activos: 0, llamadas: 0 }).llamadas = r.llamadas;
+    for (const r of km.rows) embudo[r.vendedor] = { kommo: r.kommo, mp: r.mp, interesados: r.interesados, dias_activos: r.dias_activos, llamadas: 0, int_dni: 0, compraron: 0 };
+    for (const r of gr.rows) (embudo[r.vendedor] = embudo[r.vendedor] || { kommo: 0, mp: 0, interesados: 0, dias_activos: 0, llamadas: 0, int_dni: 0, compraron: 0 }).llamadas = r.llamadas;
+    for (const r of cv.rows) if (embudo[r.vendedor]) { embudo[r.vendedor].int_dni = r.int_dni; embudo[r.vendedor].compraron = r.compraron; }
     const soporte = {};
     for (const r of sp.rows) soporte[evNombre(r.vendedor)] = { ultima: r.ultima, n_mes: r.n_mes };
     res.json({ anio, mes, evaluaciones: ev.rows, soporte, embudo });
