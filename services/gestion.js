@@ -1109,12 +1109,18 @@ app.post('/cierre-diario', async (req, res) => {
     const tienda = cdTienda(b.tienda);
     const num = (v) => v === '' || v === null || v === undefined || isNaN(Number(v)) ? null : Number(v);
     // Los datos del SISTEMA se recalculan aquí (no se pueden editar desde fuera); solo
-    // clientes_hot, el cierre del día (ventas/monto) y los textos vienen de la jefatura.
+    // clientes_hot, el cierre del día, el avance del mes y los textos vienen de la jefatura.
     await ensureGestionKommoSchema();
     const sis = await cdSugerido(fecha, tienda);
     // Editables por la jefatura: clientes HOT y el cierre del día (ventas y S/).
-    const EDITABLES = ['clientes_hot', 'ventas_dia', 'monto_dia'];
-    const vals = CD_CAMPOS.map(c => EDITABLES.includes(c) ? num(b[c]) : num(sis[c]));
+    // (2026-12-12) también el avance del mes (unidades y S/); el ticket se recalcula con lo editado.
+    const EDITABLES = ['clientes_hot', 'ventas_dia', 'monto_dia', 'unidades_mes', 'monto_mes'];
+    const ed = {};
+    CD_CAMPOS.forEach(c => { ed[c] = EDITABLES.includes(c) ? num(b[c]) : num(sis[c]); });
+    if (ed.unidades_mes == null) ed.unidades_mes = num(sis.unidades_mes);
+    if (ed.monto_mes == null) ed.monto_mes = num(sis.monto_mes);
+    ed.ticket_prom_mes = ed.unidades_mes ? Math.round(((ed.monto_mes || 0) / ed.unidades_mes) * 100) / 100 : 0;
+    const vals = CD_CAMPOS.map(c => ed[c]);
     b.sugerido = sis;
     const quien = (req.usuario && (req.usuario.nombre || req.usuario.usuario)) || b.registrado_por || null;
     const cols = ['fecha', 'tienda', ...CD_CAMPOS, 'clientes_hot_detalle', 'observaciones', 'sugerido', 'registrado_por'];
@@ -2109,5 +2115,163 @@ async function revisarCortesPush() {
 }
 setTimeout(revisarCortesPush, 15000);
 setInterval(revisarCortesPush, 60000);
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 🎯 EVALUACIÓN Y PLAN DE DESARROLLO POR VENDEDOR — Realzza (Chiclayo/Piura/Lima)
+// · eval_vendedor: 1 evaluación MENSUAL por vendedor (4 variables 1-5 + diagnóstico +
+//   plan de acción + compromiso de motos). Upsert por (anio, mes, vendedor).
+// · eval_soporte: bitácora DIARIA del jefe de tienda (seguimiento/coaching al vendedor).
+// Las motos (estado EN FOCO / FUERA DE FOCO) las calcula /ventas/ventas-realzza/motos-vendedor.
+// Solo jefaturas (cualquier rol ≠ vendedor); quién registra sale del token.
+// ─────────────────────────────────────────────────────────────────────────────
+const EV_VARIABLES = ['conocimiento_producto', 'tecnica_cierre', 'manejo_objeciones', 'productividad_embudo'];
+let evSchemaLista = false;
+async function ensureEvalSchema() {
+  if (!pgPool || evSchemaLista) return;
+  await pgPool.query(`
+    CREATE TABLE IF NOT EXISTS eval_vendedor (
+      id BIGSERIAL PRIMARY KEY,
+      anio INTEGER NOT NULL, mes INTEGER NOT NULL,
+      tienda TEXT, vendedor TEXT NOT NULL,
+      conocimiento_producto SMALLINT, tecnica_cierre SMALLINT, manejo_objeciones SMALLINT, productividad_embudo SMALLINT,
+      diagnostico TEXT, plan_accion TEXT, compromiso_motos INTEGER, motos_al_evaluar INTEGER,
+      evaluado_por TEXT, creado_en TIMESTAMPTZ NOT NULL DEFAULT now(), actualizado_en TIMESTAMPTZ NOT NULL DEFAULT now(),
+      UNIQUE (anio, mes, vendedor)
+    );
+    CREATE TABLE IF NOT EXISTS eval_soporte (
+      id BIGSERIAL PRIMARY KEY,
+      fecha DATE NOT NULL,
+      tienda TEXT, vendedor TEXT NOT NULL,
+      tipo_accion TEXT, variable TEXT, detalle TEXT, compromiso TEXT,
+      registrado_por TEXT, creado_en TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS ix_eval_soporte_vend ON eval_soporte (vendedor, fecha);
+  `);
+  evSchemaLista = true;
+}
+const evNombre = (v) => String(v || '').trim().toUpperCase().replace(/\s+/g, ' ');
+const evQuien = (req) => (req.usuario && (req.usuario.nombre || req.usuario.usuario)) || null;
+const evEsVendedor = (req) => String(req.usuario?.rol || '').toLowerCase() === 'vendedor';
+const evNota = (v) => { const n = parseInt(v, 10); return n >= 1 && n <= 5 ? n : null; };
+
+// GET /eval-vendedor?anio=&mes=  → evaluaciones del mes + resumen de bitácora + embudo por asesor
+app.get('/eval-vendedor', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  if (evEsVendedor(req)) return res.status(403).json({ success: false, message: 'Sin permiso.' });
+  try {
+    await ensureEvalSchema();
+    await ensureGestionKommoSchema();
+    const hoy = new Date();
+    const anio = parseInt(req.query.anio, 10) || hoy.getFullYear();
+    const mes = parseInt(req.query.mes, 10) || (hoy.getMonth() + 1);
+    const ev = await pgPool.query(`SELECT * FROM eval_vendedor WHERE anio = $1 AND mes = $2`, [anio, mes]);
+    // Bitácora: última anotación (de cualquier fecha) + cuántas en el mes.
+    const sp = await pgPool.query(`
+      SELECT vendedor, to_char(MAX(fecha),'YYYY-MM-DD') AS ultima,
+             COUNT(*) FILTER (WHERE fecha >= make_date($1,$2,1) AND fecha < make_date($1,$2,1) + interval '1 month')::int AS n_mes
+      FROM eval_soporte GROUP BY vendedor`, [anio, mes]);
+    // Embudo del mes por asesor (referencia para la variable 4).
+    const km = await pgPool.query(`
+      SELECT UPPER(TRIM(asesor)) AS vendedor,
+        COUNT(*) FILTER (WHERE UPPER(TRIM(COALESCE(market_place,''))) NOT IN ('SI','SÍ'))::int AS kommo,
+        COUNT(*) FILTER (WHERE UPPER(TRIM(COALESCE(market_place,''))) IN ('SI','SÍ'))::int AS mp,
+        COUNT(*) FILTER (WHERE UPPER(TRIM(COALESCE(resultado_gestion,''))) = 'INTERESADO')::int AS interesados,
+        COUNT(DISTINCT marca_temporal::date)::int AS dias_activos
+      FROM gestion_kommo
+      WHERE UPPER(COALESCE(canal,'')) = 'REALZZA'
+        AND marca_temporal >= make_date($1,$2,1) AND marca_temporal < make_date($1,$2,1) + interval '1 month'
+      GROUP BY 1`, [anio, mes]);
+    let gr = { rows: [] };
+    try {
+      gr = await pgPool.query(`
+        SELECT UPPER(TRIM(asesor_realzza)) AS vendedor, COUNT(*)::int AS llamadas
+        FROM gestion_realzza
+        WHERE marca_temporal >= make_date($1,$2,1) AND marca_temporal < make_date($1,$2,1) + interval '1 month'
+        GROUP BY 1`, [anio, mes]);
+    } catch (_) { /* tabla aún no creada en este entorno */ }
+    const embudo = {};
+    for (const r of km.rows) embudo[r.vendedor] = { kommo: r.kommo, mp: r.mp, interesados: r.interesados, dias_activos: r.dias_activos, llamadas: 0 };
+    for (const r of gr.rows) (embudo[r.vendedor] = embudo[r.vendedor] || { kommo: 0, mp: 0, interesados: 0, dias_activos: 0, llamadas: 0 }).llamadas = r.llamadas;
+    const soporte = {};
+    for (const r of sp.rows) soporte[evNombre(r.vendedor)] = { ultima: r.ultima, n_mes: r.n_mes };
+    res.json({ anio, mes, evaluaciones: ev.rows, soporte, embudo });
+  } catch (e) { console.error('❌ GET /eval-vendedor', e); res.status(500).json({ success: false, message: 'No se pudieron obtener las evaluaciones.' }); }
+});
+
+// POST /eval-vendedor — guarda (o reemplaza) la evaluación mensual de un vendedor.
+app.post('/eval-vendedor', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  if (evEsVendedor(req)) return res.status(403).json({ success: false, message: 'Sin permiso.' });
+  try {
+    await ensureEvalSchema();
+    const b = req.body || {};
+    const anio = parseInt(b.anio, 10), mes = parseInt(b.mes, 10);
+    const vendedor = evNombre(b.vendedor);
+    if (!anio || !(mes >= 1 && mes <= 12) || !vendedor) return res.status(400).json({ success: false, message: 'anio, mes y vendedor son obligatorios.' });
+    const num = (v) => v === '' || v === null || v === undefined || isNaN(Number(v)) ? null : Math.round(Number(v));
+    const cols = ['anio', 'mes', 'tienda', 'vendedor', ...EV_VARIABLES, 'diagnostico', 'plan_accion', 'compromiso_motos', 'motos_al_evaluar', 'evaluado_por'];
+    const params = [anio, mes, String(b.tienda || '').trim().toUpperCase() || null, vendedor,
+      ...EV_VARIABLES.map(k => evNota(b[k])),
+      (b.diagnostico || '').toString().trim() || null, (b.plan_accion || '').toString().trim() || null,
+      num(b.compromiso_motos), num(b.motos_al_evaluar), evQuien(req)];
+    const ph = cols.map((_, i) => `$${i + 1}`).join(',');
+    const upd = cols.slice(4).map(c => `${c} = EXCLUDED.${c}`).join(', ');
+    const { rows } = await pgPool.query(`
+      INSERT INTO eval_vendedor (${cols.join(',')}) VALUES (${ph})
+      ON CONFLICT (anio, mes, vendedor) DO UPDATE SET tienda = EXCLUDED.tienda, ${upd}, actualizado_en = now()
+      RETURNING *`, params);
+    res.json({ success: true, evaluacion: rows[0] });
+  } catch (e) { console.error('❌ POST /eval-vendedor', e); res.status(500).json({ success: false, message: 'No se pudo guardar la evaluación.' }); }
+});
+
+// GET /eval-soporte?vendedor=&desde=&hasta=  → bitácora del supervisor
+app.get('/eval-soporte', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  if (evEsVendedor(req)) return res.status(403).json({ success: false, message: 'Sin permiso.' });
+  try {
+    await ensureEvalSchema();
+    const cond = []; const params = [];
+    if (req.query.vendedor) { params.push(evNombre(req.query.vendedor)); cond.push(`UPPER(TRIM(vendedor)) = $${params.length}`); }
+    if (req.query.desde) { params.push(String(req.query.desde).slice(0, 10)); cond.push(`fecha >= $${params.length}`); }
+    if (req.query.hasta) { params.push(String(req.query.hasta).slice(0, 10)); cond.push(`fecha <= $${params.length}`); }
+    const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
+    const { rows } = await pgPool.query(`
+      SELECT id, to_char(fecha,'YYYY-MM-DD') AS fecha, tienda, vendedor, tipo_accion, variable, detalle, compromiso, registrado_por, creado_en
+      FROM eval_soporte ${where} ORDER BY fecha DESC, id DESC LIMIT 2000`, params);
+    res.json(rows);
+  } catch (e) { console.error('❌ GET /eval-soporte', e); res.status(500).json({ success: false, message: 'No se pudo obtener la bitácora.' }); }
+});
+
+// POST /eval-soporte — nueva anotación de la bitácora (fecha por defecto = hoy Lima).
+app.post('/eval-soporte', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  if (evEsVendedor(req)) return res.status(403).json({ success: false, message: 'Sin permiso.' });
+  try {
+    await ensureEvalSchema();
+    const b = req.body || {};
+    const vendedor = evNombre(b.vendedor);
+    const fecha = /^\d{4}-\d{2}-\d{2}$/.test(String(b.fecha || '').slice(0, 10)) ? String(b.fecha).slice(0, 10) : ahoraLima().ts.slice(0, 10);
+    const detalle = (b.detalle || '').toString().trim();
+    if (!vendedor || !detalle) return res.status(400).json({ success: false, message: 'vendedor y detalle son obligatorios.' });
+    const { rows } = await pgPool.query(`
+      INSERT INTO eval_soporte (fecha, tienda, vendedor, tipo_accion, variable, detalle, compromiso, registrado_por)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+      [fecha, String(b.tienda || '').trim().toUpperCase() || null, vendedor, (b.tipo_accion || '').toString().trim() || null,
+        (b.variable || '').toString().trim() || null, detalle, (b.compromiso || '').toString().trim() || null, evQuien(req)]);
+    res.json({ success: true, id: rows[0].id });
+  } catch (e) { console.error('❌ POST /eval-soporte', e); res.status(500).json({ success: false, message: 'No se pudo guardar la anotación.' }); }
+});
+
+// DELETE /eval-soporte/:id — borra una anotación (corrección de errores de digitación).
+app.delete('/eval-soporte/:id', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  if (evEsVendedor(req)) return res.status(403).json({ success: false, message: 'Sin permiso.' });
+  try {
+    await ensureEvalSchema();
+    const { rowCount } = await pgPool.query('DELETE FROM eval_soporte WHERE id = $1', [parseInt(req.params.id, 10)]);
+    res.json({ success: rowCount > 0 });
+  } catch (e) { console.error('❌ DELETE /eval-soporte', e); res.status(500).json({ success: false, message: 'No se pudo eliminar.' }); }
+});
 
 module.exports = app;   // (Unificado) sin listen: escucha el server.js unificado
