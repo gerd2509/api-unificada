@@ -1169,8 +1169,12 @@ app.post('/cronograma/marcas', async (req, res) => {
 // GET /gestion-kommo/embudo-mp?desde=&hasta=&tienda=
 // Embudo de MARKET PLACE Realzza: cada registro KOMMO con MARKET PLACE = SI en el rango
 // (por día de registro) + su presupuesto (MK - PRESUPUESTO), resultado y — si el cliente
-// compró DESPUÉS (o el mismo día) del registro — la PRIMERA venta válida en ventas_realzza
-// por DNI (sin NC / incautación / anulada, monto > 0). El front arma el embudo y el detalle.
+// compró — la PRIMERA venta MARKET PLACE en ventas_realzza por DNI.
+// (2026-12-14) Venta = MISMA definición que Embudos de Gestión: tipo_base MARKET PLACE /
+// MARKET PLACE PRESUPUESTO, sin NOTA DE CRÉDITO y monto > 0 (los cascos de regalo van en 0).
+// Solo ventas cuya fecha cae en el rango; se acepta la venta hasta 3 días ANTES del registro
+// (registro tardío del asesor).
+const MP_DIAS_REGISTRO_TARDIO = 3;
 app.get('/gestion-kommo/embudo-mp', async (req, res) => {
   if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
   try {
@@ -1195,15 +1199,14 @@ app.get('/gestion-kommo/embudo-mp', async (req, res) => {
         SELECT regexp_replace(COALESCE(doc_identidad,''), '\\D', '', 'g') AS dni_n,
                codigo_cv, fecha_cv, monto_consolidado, productos, sede, vendedor, tipo_base
         FROM ventas_realzza
-        WHERE fecha_cv >= $1::date
+        WHERE fecha_cv >= $1::date AND fecha_cv <= $2::date   -- solo ventas DEL periodo (igual que Embudos)
+          AND UPPER(COALESCE(tipo_base,'')) LIKE 'MARKET PLACE%'
           AND UPPER(COALESCE(estado_venta,'')) NOT LIKE '%NOTA DE%'
-          AND UPPER(COALESCE(estado_venta,'')) NOT LIKE '%INCAUTAC%'
-          AND UPPER(COALESCE(estado_venta,'')) NOT LIKE '%ANULAD%'
           AND COALESCE(monto_consolidado,0) > 0
           AND regexp_replace(COALESCE(doc_identidad,''), '\\D', '', 'g') IN (SELECT dni_n FROM g WHERE dni_n <> '')
       )
       , x AS (
-        SELECT g.*, vv.codigo_cv, vv.fecha_cv, vv.monto_consolidado, vv.productos, vv.sede AS v_sede, vv.vendedor AS v_vendedor,
+        SELECT g.*, vv.codigo_cv, vv.fecha_cv, vv.monto_consolidado, vv.productos, vv.sede AS v_sede, vv.vendedor AS v_vendedor, vv.tipo_base AS v_tipo_base,
                -- Una venta se atribuye a UN solo registro: el INTERESADO más cercano antes de la
                -- venta (si ninguno fue interesado, el último registro). Así no se duplica cuando el
                -- mismo cliente tiene varios registros (otro asesor, otro día, reingreso).
@@ -1212,7 +1215,7 @@ app.get('/gestion-kommo/embudo-mp', async (req, res) => {
                           g.marca_temporal DESC, g.id DESC) AS rn_cv
         FROM g
         LEFT JOIN LATERAL (
-          SELECT * FROM v WHERE g.dni_n <> '' AND v.dni_n = g.dni_n AND v.fecha_cv >= g.marca_temporal::date
+          SELECT * FROM v WHERE g.dni_n <> '' AND v.dni_n = g.dni_n AND v.fecha_cv >= g.marca_temporal::date - ${MP_DIAS_REGISTRO_TARDIO}
           ORDER BY v.fecha_cv, v.codigo_cv LIMIT 1
         ) vv ON true
       )
@@ -1224,7 +1227,8 @@ app.get('/gestion-kommo/embudo-mp', async (req, res) => {
              CASE WHEN x.rn_cv = 1 THEN x.monto_consolidado::float END AS monto_venta,
              CASE WHEN x.rn_cv = 1 THEN x.productos END AS productos_venta,
              CASE WHEN x.rn_cv = 1 THEN x.v_sede END AS sede_venta,
-             CASE WHEN x.rn_cv = 1 THEN x.v_vendedor END AS vendedor_venta
+             CASE WHEN x.rn_cv = 1 THEN x.v_vendedor END AS vendedor_venta,
+             CASE WHEN x.rn_cv = 1 THEN x.v_tipo_base END AS tipo_base_venta
       FROM x
       ORDER BY x.marca_temporal, x.id`;
     const { rows } = await pgPool.query(sql, params);
@@ -1232,6 +1236,62 @@ app.get('/gestion-kommo/embudo-mp', async (req, res) => {
   } catch (e) {
     console.error('❌ GET /gestion-kommo/embudo-mp:', e);
     res.status(500).json({ success: false, message: 'No se pudo armar el embudo de Market Place.' });
+  }
+});
+
+// GET /gestion-kommo/ventas-mp?desde=&hasta=&tienda=
+// Las ventas MARKET PLACE del periodo por FECHA DE VENTA — mismo número que Embudos de
+// Gestión: ventas_realzza con tipo_base MARKET PLACE (sin presupuesto) / MARKET PLACE
+// PRESUPUESTO (con), sin NOTA DE CRÉDITO y monto > 0. Para auditar el mapeo, cada venta
+// trae el registro Kommo MARKET PLACE de su DNI (90 días antes hasta 3 días después de la
+// venta; prioriza INTERESADO y el más cercano) y cuántos registros Kommo NO-MP tiene ese DNI.
+app.get('/gestion-kommo/ventas-mp', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    await ensureGestionKommoSchema();
+    const desde = String(req.query.desde || '').slice(0, 10);
+    const hasta = String(req.query.hasta || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(desde) || !/^\d{4}-\d{2}-\d{2}$/.test(hasta)) {
+      return res.status(400).json({ success: false, message: 'desde y hasta (aaaa-mm-dd) son obligatorios.' });
+    }
+    const tienda = String(req.query.tienda || '').trim().toUpperCase();
+    let condT = '';
+    if (tienda === 'REALZZA PIURA') condT = `AND UPPER(COALESCE(r.sede,'')) LIKE '%PIURA%'`;
+    else if (tienda === 'REALZZA LIMA') condT = `AND UPPER(COALESCE(r.sede,'')) LIKE '%LIMA%'`;
+    else if (tienda === 'REALZZA') condT = `AND UPPER(COALESCE(r.sede,'')) NOT LIKE '%PIURA%' AND UPPER(COALESCE(r.sede,'')) NOT LIKE '%LIMA%'`;
+    const { rows } = await pgPool.query(`
+      WITH v AS (
+        SELECT r.codigo_cv, r.fecha_cv, r.sede, r.vendedor, r.tipo_base, r.monto_consolidado, r.productos, r.estado_venta,
+               regexp_replace(COALESCE(r.doc_identidad,''), '\\D', '', 'g') AS dni
+        FROM ventas_realzza r
+        WHERE r.fecha_cv >= $1::date AND r.fecha_cv <= $2::date
+          AND UPPER(COALESCE(r.tipo_base,'')) LIKE 'MARKET PLACE%'
+          AND UPPER(COALESCE(r.estado_venta,'')) NOT LIKE '%NOTA DE%'
+          AND COALESCE(r.monto_consolidado,0) > 0 ${condT}
+      )
+      SELECT v.codigo_cv, to_char(v.fecha_cv,'YYYY-MM-DD') AS fecha_venta, v.sede, v.vendedor, v.tipo_base,
+             v.monto_consolidado::float AS monto, v.productos, v.estado_venta, v.dni, vt.cliente_venta AS cliente,
+             g.id AS reg_id, to_char(g.marca_temporal,'YYYY-MM-DD') AS reg_fecha, g.asesor AS reg_asesor,
+             g.mk_presupuesto AS reg_presupuesto, g.resultado_gestion AS reg_resultado, g.origen AS reg_origen,
+             (SELECT COUNT(*)::int FROM gestion_kommo k
+               WHERE v.dni <> '' AND regexp_replace(COALESCE(k.dni_cliente,''), '\\D', '', 'g') = v.dni
+                 AND UPPER(TRIM(COALESCE(k.market_place,''))) NOT IN ('SI','SÍ')) AS regs_no_mp
+      FROM v
+      LEFT JOIN ventas vt ON vt.codigo_cv = v.codigo_cv
+      LEFT JOIN LATERAL (
+        SELECT k.* FROM gestion_kommo k
+        WHERE v.dni <> '' AND regexp_replace(COALESCE(k.dni_cliente,''), '\\D', '', 'g') = v.dni
+          AND UPPER(TRIM(COALESCE(k.market_place,''))) IN ('SI','SÍ')
+          AND k.marca_temporal::date BETWEEN v.fecha_cv - 90 AND v.fecha_cv + ${MP_DIAS_REGISTRO_TARDIO}
+        ORDER BY (UPPER(TRIM(COALESCE(k.resultado_gestion,''))) = 'INTERESADO') DESC,
+                 abs(k.marca_temporal::date - v.fecha_cv), k.id DESC
+        LIMIT 1
+      ) g ON true
+      ORDER BY v.fecha_cv, v.codigo_cv`, [desde, hasta]);
+    res.json(rows);
+  } catch (e) {
+    console.error('❌ GET /gestion-kommo/ventas-mp:', e);
+    res.status(500).json({ success: false, message: 'No se pudieron obtener las ventas de Market Place.' });
   }
 });
 
