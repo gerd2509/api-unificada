@@ -389,6 +389,31 @@ app.get('/ventas', async (req, res) => {
   }
 });
 
+// GET /ventas/compras-previas?anio=&mes= — de los clientes que compraron en ese mes, los que
+// YA tenían algún registro en `ventas` (afectaciones, cualquier sede y estado) ANTES del día 1
+// del mes, con la fecha del último. Quien no sale aquí es cliente NUEVO de verdad (el
+// TipoCliente del Excel marca como nuevos a muchos que ya habían comprado).
+// DNI sin ceros a la izquierda. Devuelve [{dni, ultima}].
+app.get('/ventas/compras-previas', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const anio = parseInt(req.query.anio, 10), mes = parseInt(req.query.mes, 10);
+  if (!anio || !(mes >= 1 && mes <= 12)) return res.status(400).json({ success: false, message: 'anio y mes son obligatorios.' });
+  try {
+    const rows = await cached(`ventas-compras-previas|${anio}|${mes}`, req.query.fresh, async () => (await pgPool.query(`
+      WITH h AS MATERIALIZED (
+        SELECT fecha_cv, ltrim(regexp_replace(COALESCE(doc_identidad,''), '\\D', '', 'g'), '0') AS dni
+        FROM ventas WHERE fecha_cv < make_date($1,$2,1) + interval '1 month'
+      ),
+      m AS (SELECT DISTINCT dni FROM h WHERE dni <> '' AND fecha_cv >= make_date($1,$2,1))
+      SELECT h.dni, to_char(MAX(h.fecha_cv),'YYYY-MM-DD') AS ultima
+      FROM h JOIN m ON m.dni = h.dni
+      WHERE h.fecha_cv < make_date($1,$2,1)
+      GROUP BY h.dni`, [anio, mes])).rows);
+    res.json(rows);
+  } catch (e) { console.error('❌ GET /ventas/compras-previas:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
 // GET /ventas/evolutivo — neto REAL mensual por SEDE (todos los meses/años) para el gráfico
 // evolutivo de Ventas Sedes: el mes de la VENTA (CV) manda siempre su número real
 // (congelado); la NC/incautación resta aparte en SU PROPIO mes de afectación (AF) — mismo
