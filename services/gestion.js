@@ -2179,13 +2179,13 @@ setInterval(revisarCortesPush, 60000);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 🎯 EVALUACIÓN Y PLAN DE DESARROLLO POR VENDEDOR — Realzza (Chiclayo/Piura/Lima)
-// · eval_vendedor: 1 evaluación MENSUAL por vendedor (4 variables 1-5 + diagnóstico +
+// · eval_vendedor: 1 evaluación MENSUAL por vendedor (5 variables 1-5 + diagnóstico +
 //   plan de acción + compromiso de motos). Upsert por (anio, mes, vendedor).
 // · eval_soporte: bitácora DIARIA del jefe de tienda (seguimiento/coaching al vendedor).
 // Las motos (estado EN FOCO / FUERA DE FOCO) las calcula /ventas/ventas-realzza/motos-vendedor.
 // Solo jefaturas (cualquier rol ≠ vendedor); quién registra sale del token.
 // ─────────────────────────────────────────────────────────────────────────────
-const EV_VARIABLES = ['conocimiento_producto', 'tecnica_cierre', 'manejo_objeciones', 'productividad_embudo'];
+const EV_VARIABLES = ['conocimiento_producto', 'financiamiento', 'tecnica_cierre', 'manejo_objeciones', 'productividad_embudo'];
 let evSchemaLista = false;
 async function ensureEvalSchema() {
   if (!pgPool || evSchemaLista) return;
@@ -2199,6 +2199,7 @@ async function ensureEvalSchema() {
       evaluado_por TEXT, creado_en TIMESTAMPTZ NOT NULL DEFAULT now(), actualizado_en TIMESTAMPTZ NOT NULL DEFAULT now(),
       UNIQUE (anio, mes, vendedor)
     );
+    ALTER TABLE eval_vendedor ADD COLUMN IF NOT EXISTS financiamiento SMALLINT;
     CREATE TABLE IF NOT EXISTS eval_soporte (
       id BIGSERIAL PRIMARY KEY,
       fecha DATE NOT NULL,

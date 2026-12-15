@@ -1764,6 +1764,41 @@ app.get('/ventas-realzza/motos-vendedor', async (req, res) => {
   } catch (e) { console.error('❌ GET /ventas-realzza/motos-vendedor:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
 });
 
+// GET /ventas-realzza/ventas-cliente?desde=&hasta=   (aaaa-mm-dd, por fecha de venta)
+//   Ventas Realzza válidas con el DNI del cliente, para saber qué AGENDAMIENTOS terminaron
+//   en venta (Cierre de Gestión → Reporte de objetivos → Atención de agendamientos).
+//   Mismo criterio "al cierre del mes": sin anuladas del mismo mes, sin refacturaciones y
+//   sin obsequios (monto 0). `corte` = última fecha_cv cargada de Realzza.
+app.get('/ventas-realzza/ventas-cliente', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const desde = String(req.query.desde || ''), hasta = String(req.query.hasta || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(desde) || !/^\d{4}-\d{2}-\d{2}$/.test(hasta)) {
+    return res.status(400).json({ success: false, message: 'desde y hasta (aaaa-mm-dd) son obligatorios.' });
+  }
+  try {
+    const { rows } = await pgPool.query(`
+      WITH per AS (
+        SELECT v.codigo_cv, v.fecha_cv, v.anio_cv, v.mes_cv, v.estado_venta, v.anio_af, v.mes_af,
+               v.vendedor, v.sede, v.productos, v.monto_consolidado, v.cliente_venta,
+               regexp_replace(COALESCE(v.doc_identidad,''), '\\D', '', 'g') AS dni,
+               (UPPER(COALESCE(v.estado_tipo_producto,'')) LIKE '%MOTO%') AS es_moto
+        FROM ventas v
+        WHERE v.sede ILIKE '%REALZZA%' AND v.fecha_cv >= $2::date AND v.fecha_cv <= $3::date
+      ),
+      ${NC_ORIG_CTE('$1::int')},
+      refact AS (SELECT DISTINCT p.codigo_cv FROM per p ${REFACT_JOIN('p')})
+      SELECT codigo_cv, to_char(fecha_cv,'YYYY-MM-DD') AS fecha, dni, cliente_venta AS cliente,
+             vendedor, sede, productos, monto_consolidado::float AS monto, es_moto
+      FROM per
+      WHERE dni <> '' AND COALESCE(monto_consolidado,0) > 0
+        AND NOT ${ANULADA_MISMO_MES_SQL()} AND codigo_cv NOT IN (SELECT codigo_cv FROM refact)
+      ORDER BY fecha_cv, codigo_cv`, [parseInt(desde.slice(0, 4), 10), desde, hasta]);
+    const c = await pgPool.query(`SELECT to_char(MAX(fecha_cv),'YYYY-MM-DD') AS corte FROM ventas WHERE sede ILIKE '%REALZZA%'`);
+    res.json({ corte: c.rows[0]?.corte || null, rows });
+  } catch (e) { console.error('❌ GET /ventas-realzza/ventas-cliente:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
 // GET /ventas-realzza/motos-fuente?anioDesde=&mesDesde=&anioHasta=&mesHasta=
 //   Solo MOTOS (estado_tipo_producto LIKE '%MOTO%') de Realzza, operaciones NETAS
 //   (− NC/incautaciones arrastradas) por mes, agrupadas en 2 fuentes:
