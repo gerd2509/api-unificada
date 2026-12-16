@@ -8,6 +8,7 @@ const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const jwt = require('jsonwebtoken');
+const { Pool } = require('pg');
 
 // Firma los tokens de sesión (JWT) y los de servicio (llamadas internas entre
 // microservicios). OBLIGATORIO en producción — sin esto el servidor no arranca,
@@ -66,6 +67,43 @@ const limiteLogin = rateLimit({
   message: { success: false, message: 'Demasiados intentos de inicio de sesión. Espera unos minutos.' },
 });
 
+/** Límite de la consulta pública de marca del login (frena el barrido de usuarios). */
+const limiteMarca = rateLimit({ windowMs: 15 * 60 * 1000, max: 200, standardHeaders: true, legacyHeaders: false, message: {} });
+
+/** Límite para "olvidé mi contraseña" (pedir y usar el código): más estricto que el login. */
+const limiteRecuperar = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Demasiados intentos. Espera unos minutos y vuelve a probar.' },
+});
+
+// Freno de fuerza bruta POR CUENTA (el límite por IP no basta: los usuarios son DNIs). En
+// memoria: el servicio corre en 1 sola instancia. 8 fallos desde la misma IP, o 40 en total
+// (ataque repartido), bloquean esa cuenta 15 min.
+const FALLOS_VENTANA_MS = 15 * 60 * 1000;
+const fallosLogin = new Map();   // clave → { n, hasta }
+const clavesFallo = (usuario, ip) => {
+  const u = String(usuario || '').trim().toLowerCase().slice(0, 100);
+  return [[`${u}|${ip}`, 8], [`${u}|*`, 40]];
+};
+function cuentaBloqueada(usuario, ip) {
+  return clavesFallo(usuario, ip).some(([k, max]) => {
+    const f = fallosLogin.get(k);
+    return !!f && f.hasta > Date.now() && f.n >= max;
+  });
+}
+function registrarFallo(usuario, ip) {
+  const ahora = Date.now();
+  if (fallosLogin.size > 5000) for (const [k, f] of fallosLogin) if (f.hasta <= ahora) fallosLogin.delete(k);
+  for (const [k] of clavesFallo(usuario, ip)) {
+    const f = fallosLogin.get(k);
+    if (f && f.hasta > ahora) f.n++; else fallosLogin.set(k, { n: 1, hasta: ahora + FALLOS_VENTANA_MS });
+  }
+}
+function limpiarFallos(usuario, ip) { for (const [k] of clavesFallo(usuario, ip)) fallosLogin.delete(k); }
+
 /** Aplica trust proxy + helmet + CORS + límite general. Llamar justo después de
  *  crear la app, ANTES de express.json() y de las rutas. */
 function aplicarSeguridad(app) {
@@ -116,11 +154,73 @@ function firmarTokenServicio() {
   return jwt.sign({ servicio: true }, JWT_SECRET, { expiresIn: '3650d' });
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Sesión VIGENTE: el token solo dice quién es. El rol, las sedes y los módulos se leen de la
+// tabla `usuarios` (caché de 30 s), nunca del navegador ni de lo que decía el token al
+// iniciar sesión. Así, desactivar a alguien, cambiarle el rol o la contraseña corta o
+// actualiza sus sesiones abiertas en segundos.
+// ─────────────────────────────────────────────────────────────────────────────
+const poolSesion = process.env.DATABASE_URL
+  ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 2 })
+  : null;
+if (poolSesion) poolSesion.on('error', (e) => console.error('⚠️ pool de sesión:', e.message));
+const SESION_TTL_MS = 30 * 1000;
+const sesiones = new Map();   // usuario (minúsculas) → { t, u }
+
+async function usuarioVigente(usuario) {
+  const k = String(usuario || '').toLowerCase();
+  const hit = sesiones.get(k);
+  if (hit && Date.now() - hit.t < SESION_TTL_MS) return hit.u;
+  try {
+    const { rows } = await poolSesion.query('SELECT * FROM usuarios WHERE lower(usuario) = $1 LIMIT 1', [k]);
+    const r = rows[0];
+    const u = r && r.activo ? {
+      nombre: r.nombre || '', rol: r.rol || '', sede: r.sede || '',
+      sedes: Array.isArray(r.sedes) && r.sedes.length ? r.sedes : (r.sede ? [r.sede] : []),
+      vendedor: r.vendedor || '', canal: r.canal || '',
+      modulos: Array.isArray(r.modulos) ? r.modulos : null,
+      claveDesde: r.password_cambiada_en ? Math.floor(new Date(r.password_cambiada_en).getTime() / 1000) : 0,
+    } : null;
+    sesiones.set(k, { t: Date.now(), u });
+    return u;
+  } catch (e) {
+    if (hit) return hit.u;   // la BD falló un momento: vale lo último que se leyó de ella
+    throw e;
+  }
+}
+/** Olvida lo cacheado (llamar al crear/editar/borrar usuarios o cambiar contraseñas). */
+function invalidarSesiones() { sesiones.clear(); }
+
+const rolDe = (req) => String(req.usuario?.rol || '').trim().toLowerCase();
+const esAdmin = (req) => !!req.usuario?.servicio || rolDe(req) === 'admin';
+const ROLES_JEFATURA = ['admin', 'gerente', 'supervisor', 'jefe_almacen'];
+const ESCRITURA = ['POST', 'PUT', 'PATCH', 'DELETE'];
+
+/** Reglas por rol, aplicadas en el SERVIDOR. Van después de crearRequireAuth y antes de las rutas.
+ *   nivel 'admin'    → solo administrador.
+ *   nivel 'jefatura' → admin / gerente / supervisor / jefe de almacén.
+ *  `roles`: otros roles que también pasan (p. ej. chofer).
+ *  `modulos`: además entra quien tenga alguno de esos módulos asignado en Seguridad.
+ *  `metodos`: por defecto solo los que escriben (POST/PUT/PATCH/DELETE). */
+function aplicarReglas(app, reglas) {
+  for (const { rutas, nivel, metodos = ESCRITURA, modulos = [], roles = [] } of reglas) {
+    app.use(rutas, (req, res, next) => {
+      if (!metodos.includes(req.method) || esAdmin(req)) return next();
+      if (nivel === 'jefatura' && ROLES_JEFATURA.includes(rolDe(req))) return next();
+      if (roles.includes(rolDe(req))) return next();
+      const suyos = Array.isArray(req.usuario?.modulos) ? req.usuario.modulos : [];
+      if (modulos.some(m => suyos.includes(m))) return next();
+      console.warn(`🚫 Acceso denegado: ${req.usuario?.usuario || '?'} (${rolDe(req) || 'sin rol'}) ${req.method} ${req.baseUrl}${req.path}`);
+      res.status(403).json({ success: false, message: 'No tienes permiso para hacer esto.' });
+    });
+  }
+}
+
 /** Crea el middleware que exige el token en cada request, salvo las rutas
  *  públicas que se le pasen (método + path EXACTOS, relativos al mount point:
  *  dentro de sheets.js un POST a /sheets/auth/login llega como '/auth/login'). */
 function crearRequireAuth(rutasPublicas = []) {
-  return function requireAuth(req, res, next) {
+  return async function requireAuth(req, res, next) {
     const esPublica = rutasPublicas.some(r => r.metodo === req.method && r.ruta === req.path);
     if (esPublica) return next();
 
@@ -128,13 +228,27 @@ function crearRequireAuth(rutasPublicas = []) {
     const token = header.startsWith('Bearer ') ? header.slice(7).trim() : null;
     if (!token) return res.status(401).json({ success: false, message: 'No autenticado.' });
 
-    try {
-      req.usuario = jwt.verify(token, JWT_SECRET);
-      next();
-    } catch (e) {
-      res.status(401).json({ success: false, message: 'Sesión inválida o expirada. Vuelve a iniciar sesión.' });
+    const invalida = () => res.status(401).json({ success: false, message: 'Sesión inválida o expirada. Vuelve a iniciar sesión.' });
+    let datos;
+    try { datos = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }); } catch (e) { return invalida(); }
+    if (!datos.servicio) {
+      if (!poolSesion) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+      let vigente;
+      try { vigente = await usuarioVigente(datos.usuario); } catch (e) {
+        console.error('❌ No se pudo validar la sesión:', e.message);
+        return res.status(503).json({ success: false, message: 'No se pudo validar tu sesión. Intenta de nuevo.' });
+      }
+      // Dado de baja, o token anterior al último cambio de contraseña.
+      if (!vigente || (datos.iat || 0) < vigente.claveDesde) return invalida();
+      const { claveDesde, ...actual } = vigente;
+      datos = { ...datos, ...actual };
     }
+    req.usuario = datos;
+    next();
   };
 }
 
-module.exports = { aplicarSeguridad, limiteLogin, firmarToken, firmarTokenServicio, crearRequireAuth };
+module.exports = {
+  aplicarSeguridad, limiteLogin, limiteRecuperar, limiteMarca, firmarToken, firmarTokenServicio, crearRequireAuth,
+  aplicarReglas, esAdmin, invalidarSesiones, cuentaBloqueada, registrarFallo, limpiarFallos,
+};

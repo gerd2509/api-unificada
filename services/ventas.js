@@ -18,7 +18,7 @@ const multer = require('multer');
 const XLSX = require('xlsx');
 const { Pool } = require('pg');
 const { AsyncLocalStorage } = require('async_hooks');
-const { aplicarSeguridad, crearRequireAuth } = require('./_security');
+const { aplicarSeguridad, crearRequireAuth, aplicarReglas } = require('./_security');
 
 const app = express();
 const PORT = process.env.PORT || 4003;
@@ -27,6 +27,12 @@ app.use(compression());   // gzip: comprime las respuestas JSON (5-10× menos by
 aplicarSeguridad(app);    // trust proxy + helmet + CORS restringido + rate limit general
 app.use(express.json({ limit: '20mb' }));
 app.use(crearRequireAuth());   // todas las rutas de este servicio exigen sesión
+// Quién puede escribir (validado aquí, no en el navegador). Ningún asesor carga ni edita ventas.
+aplicarReglas(app, [
+  { rutas: ['/ventas/import', '/ventas-call/import', '/ventas-realzza/import', '/margen-ventas/import',
+            '/leads-kommo-call/import', '/leads-kommo-realzza/import', '/meta-sede', '/meta-tipo-base'], nivel: 'admin' },
+  { rutas: ['/'], nivel: 'jefatura', modulos: ['atribucion-call', 'avance-metas', 'avance-cartera', 'concrecion-cartera', 'listado-kommo-realzza'] },
+]);
 
 // 🐘 PostgreSQL (Neon) — misma cadena que el monolito (variable DATABASE_URL).
 const pgPool = process.env.DATABASE_URL

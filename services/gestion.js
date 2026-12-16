@@ -10,7 +10,7 @@ require('dotenv').config();
 const express = require('express');
 const compression = require('compression');
 const { Pool } = require('pg');
-const { aplicarSeguridad, crearRequireAuth, firmarTokenServicio } = require('./_security');
+const { aplicarSeguridad, crearRequireAuth, firmarTokenServicio, aplicarReglas } = require('./_security');
 
 const app = express();
 const PORT = process.env.PORT || 4004;
@@ -20,6 +20,23 @@ aplicarSeguridad(app);    // trust proxy + helmet + CORS restringido + rate limi
 // Límite alto: el control del supervisor trae fotos en base64.
 app.use(express.json({ limit: '20mb' }));
 app.use(crearRequireAuth());   // todas las rutas de este servicio exigen sesión
+// Quién puede hacer qué (validado aquí, no en el navegador). Los asesores registran; editar,
+// borrar, sincronizar y los módulos de supervisión son de jefatura o de quien tenga el módulo.
+aplicarReglas(app, [
+  { rutas: ['/gestion/sync-sedes', '/call-sedes/sync'], nivel: 'jefatura' },
+  { rutas: ['/gestion'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion-sede'] },
+  { rutas: ['/call-sedes'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion-call-sedes'] },
+  { rutas: ['/gestion-kommo'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion-kommo'] },
+  { rutas: ['/control-supervisor'], nivel: 'jefatura', modulos: ['registro-supervisor', 'control-supervisor', 'gestion-supervisor'] },
+  { rutas: ['/cierre-diario'], nivel: 'jefatura', modulos: ['cierre-diario-realzza'] },
+  { rutas: ['/eval-vendedor', '/eval-soporte'], nivel: 'jefatura' },
+  { rutas: ['/bonos-manuales'], nivel: 'jefatura', modulos: ['pago-bonos'] },
+  { rutas: ['/cartera-piso'], nivel: 'jefatura', modulos: ['avance-cartera', 'tendencia-cartera'] },
+  { rutas: ['/productos-inventario'], nivel: 'jefatura', modulos: ['logistica-inventario'] },
+  { rutas: ['/entregas'], nivel: 'jefatura', metodos: ['PUT', 'PATCH'], roles: ['chofer', 'almacenero'],
+    modulos: ['logistica-entregas', 'logistica-calendario', 'logistica-despacho', 'logistica-rutas'] },
+  { rutas: ['/entregas'], nivel: 'jefatura', metodos: ['DELETE'], modulos: ['logistica-entregas'] },
+]);
 
 // Token de SERVICIO para las llamadas internas a sheets.js (GET /data/sedes,
 // /data/ferre) — no son llamadas de un usuario, pero sheets.js igual exige un

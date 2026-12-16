@@ -7,7 +7,11 @@ const multer = require('multer');
 const XLSX = require('xlsx');
 const bcrypt = require('bcryptjs');
 
-const { aplicarSeguridad, limiteLogin, firmarToken, crearRequireAuth } = require('./_security');
+const crypto = require('crypto');
+const {
+  aplicarSeguridad, limiteLogin, limiteRecuperar, limiteMarca, firmarToken, crearRequireAuth, aplicarReglas, esAdmin,
+  invalidarSesiones, cuentaBloqueada, registrarFallo, limpiarFallos,
+} = require('./_security');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -22,7 +26,19 @@ app.use(crearRequireAuth([
   { metodo: 'POST', ruta: '/auth/login' },
   { metodo: 'GET',  ruta: '/auth/marca' },
   { metodo: 'POST', ruta: '/auth/cambiar-password' },
+  { metodo: 'POST', ruta: '/auth/recuperar' },            // "olvidé mi contraseña": deja la solicitud
+  { metodo: 'POST', ruta: '/auth/recuperar/cambiar' },    // usa el código que entrega el administrador
 ]));
+// Quién puede hacer qué (validado aquí, no en el navegador).
+aplicarReglas(app, [
+  { rutas: ['/usuarios/bulk-cap', '/usuarios/recuperaciones'], nivel: 'admin', metodos: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'] },
+  { rutas: ['/usuarios', '/permisos', '/cap', '/gestion-call/migrar-brenda-realzza', '/gestion-call/migrar-call-a-realzza-nov'], nivel: 'admin' },
+  { rutas: ['/horarios'], nivel: 'jefatura', modulos: ['horarios'] },
+  { rutas: ['/gestion-sedes-deriv/sync'], nivel: 'jefatura', modulos: ['gestion-derivaciones-sede'] },
+  { rutas: ['/gestion-realzza'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion-campo'] },
+  { rutas: ['/gestion-call'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion'] },
+  { rutas: ['/gestion-sedes-deriv'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion-derivaciones-sede'] },
+]);
 
 // 🐘 PostgreSQL (Neon) — para el formulario de registro de gestión.
 // La cadena vive en la variable de entorno DATABASE_URL (nunca en el código).
@@ -296,6 +312,38 @@ app.get('/data/:sheetName', async (req, res) => {
   }
 });
 
+// Hash de una clave aleatoria: se compara contra él cuando el usuario no existe.
+const HASH_FALSO = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), 10);
+
+/** Token de sesión a partir de la fila de `usuarios`. */
+function tokenDe(u) {
+  return firmarToken({
+    usuario: u.usuario, nombre: u.nombre || '', rol: u.rol || '', sede: u.sede || '',
+    sedes: Array.isArray(u.sedes) && u.sedes.length ? u.sedes : (u.sede ? [u.sede] : []),
+    vendedor: u.vendedor || '', canal: u.canal || '', modulos: Array.isArray(u.modulos) ? u.modulos : null,
+  });
+}
+
+/** Motivo por el que una contraseña nueva no sirve ('' = válida). */
+function claveInvalida(nueva, u) {
+  const n = String(nueva || '');
+  if (n.length < 8) return 'La contraseña debe tener al menos 8 caracteres.';
+  if (Buffer.byteLength(n) > 72) return 'La contraseña es demasiado larga (máximo 72 caracteres).';
+  if (!/[a-zA-ZñÑ]/.test(n) || !/\d/.test(n)) return 'La contraseña debe combinar letras y números.';
+  const prohibidas = [u?.usuario, u?.dni].filter(Boolean).map(v => String(v).toLowerCase());
+  if (prohibidas.some(p => p.length >= 4 && n.toLowerCase().includes(p))) return 'La contraseña no puede contener tu usuario ni tu DNI.';
+  return '';
+}
+
+const navegadorDe = (req) => String(req.headers['user-agent'] || '').slice(0, 250) || null;
+/** Deja constancia de un cambio de contraseña (propio o hecho por un administrador). */
+async function registrarCambioClave(db, req, u, tipo, por) {
+  await db.query(
+    `INSERT INTO usuarios_contrasenas (tipo, estado, usuario_id, usuario, nombre, ip, navegador, atendido_por, completado_en)
+     VALUES ($1,'COMPLETADO',$2,$3,$4,$5,$6,$7,now())`,
+    [tipo, u.id, u.usuario, u.nombre || null, req.ip || null, navegadorDe(req), por || null]);
+}
+
 // 🔐 Login: POST /auth/login — valida SOLO contra la BD (usuarios), bcrypt.
 // El sheet ya no se usa en runtime (solo sirvió para la migración inicial).
 app.post('/auth/login', limiteLogin, async (req, res) => {
@@ -310,10 +358,16 @@ app.post('/auth/login', limiteLogin, async (req, res) => {
 
   try {
     await ensureUsuariosSchema();
-    const { rows } = await pgPool.query('SELECT * FROM usuarios WHERE lower(usuario) = lower($1)', [usuario]);
+    if (cuentaBloqueada(usuario, req.ip)) {
+      return res.status(429).json({ success: false, message: 'Demasiados intentos fallidos. Espera 15 minutos o usa «Olvidé mi contraseña».' });
+    }
+    const { rows } = await pgPool.query('SELECT * FROM usuarios WHERE lower(usuario) = lower($1)', [String(usuario)]);
     const u = rows[0];
-    const ok = u && u.activo && await bcrypt.compare(password, u.password_hash || '');
+    // Siempre se compara contra un hash, exista o no el usuario, para que el tiempo no lo delate.
+    const clave = await bcrypt.compare(String(password), u?.password_hash || HASH_FALSO);
+    const ok = u && u.activo && clave;
     if (!ok) {
+      registrarFallo(usuario, req.ip);
       return res.status(401).json({ success: false, message: 'Credenciales inválidas o usuario inactivo.' });
     }
     // El CAP es la fuente única de "¿sigue siendo vendedor activo?": si su DNI (o su
@@ -337,12 +391,10 @@ app.post('/auth/login', limiteLogin, async (req, res) => {
     } catch (e) {
       console.error('⚠️ No se pudo verificar el estado en el CAP (se deja pasar el login):', e.message);
     }
+    limpiarFallos(usuario, req.ip);
     const sedes = Array.isArray(u.sedes) && u.sedes.length ? u.sedes : (u.sede ? [u.sede] : []);
     const modulos = Array.isArray(u.modulos) ? u.modulos : null;   // null = usa default por rol-perfil
-    const token = firmarToken({
-      usuario: u.usuario, nombre: u.nombre || '', rol: u.rol || '', sede: u.sede || '',
-      sedes, vendedor: u.vendedor || '', canal: u.canal || '', modulos,
-    });
+    const token = tokenDe(u);
     res.json({
       success: true, token, nombre: u.nombre || '', rol: u.rol || '', sede: u.sede || '',
       // Sedes asignadas (varias). Si no hay lista, cae a [sede] para compatibilidad.
@@ -363,30 +415,165 @@ app.post('/auth/cambiar-password', limiteLogin, async (req, res) => {
   if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
   const { usuario, actual, nueva } = req.body || {};
   if (!usuario || !actual || !nueva) return res.status(400).json({ success: false, message: 'Faltan datos.' });
-  if (String(nueva).length < 4) return res.status(400).json({ success: false, message: 'La nueva contraseña es muy corta (mínimo 4).' });
   try {
     await ensureUsuariosSchema();
     const { rows } = await pgPool.query('SELECT * FROM usuarios WHERE lower(usuario) = lower($1)', [usuario]);
     const u = rows[0];
-    const ok = u && u.activo && await bcrypt.compare(String(actual), u.password_hash || '');
-    if (!ok) return res.status(401).json({ success: false, message: 'La contraseña actual no es correcta.' });
+    if (cuentaBloqueada(usuario, req.ip)) return res.status(429).json({ success: false, message: 'Demasiados intentos fallidos. Espera 15 minutos.' });
+    const clave = await bcrypt.compare(String(actual), u?.password_hash || HASH_FALSO);
+    if (!u || !u.activo || !clave) {
+      registrarFallo(usuario, req.ip);
+      return res.status(401).json({ success: false, message: 'La contraseña actual no es correcta.' });
+    }
+    const mal = claveInvalida(nueva, u) || (String(nueva) === String(actual) ? 'Elige una contraseña distinta a la actual.' : '');
+    if (mal) return res.status(400).json({ success: false, message: mal });
     const hash = await bcrypt.hash(String(nueva), 10);
-    await pgPool.query('UPDATE usuarios SET password_hash = $1, debe_cambiar_password = false, actualizado_en = now() WHERE id = $2', [hash, u.id]);
-    res.json({ success: true });
+    await pgPool.query('UPDATE usuarios SET password_hash = $1, debe_cambiar_password = false, password_cambiada_en = $3, actualizado_en = now() WHERE id = $2', [hash, u.id, new Date()]);
+    await registrarCambioClave(pgPool, req, u, 'CAMBIO_PROPIO', u.usuario);
+    invalidarSesiones();
+    // Las sesiones anteriores quedan cerradas; esta sigue con el token nuevo.
+    res.json({ success: true, token: tokenDe(u) });
   } catch (e) { console.error('❌ /auth/cambiar-password:', e); res.status(500).json({ success: false, message: 'No se pudo cambiar la contraseña.' }); }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 🔑 OLVIDÉ MI CONTRASEÑA. No hay correos registrados y el usuario suele ser el DNI, así que
+// NO se valida con datos personales (cualquiera podría saberlos). Flujo:
+//   1. POST /auth/recuperar { usuario }              → deja la solicitud PENDIENTE.
+//   2. Un administrador comprueba quién es y genera un código en Seguridad
+//      (POST /usuarios/recuperaciones/:id/codigo): 8 caracteres, 1 solo uso, vence en 30 min.
+//   3. POST /auth/recuperar/cambiar { usuario, codigo, nueva } → cambia la contraseña.
+// Todo queda en `usuarios_contrasenas`; del código solo se guarda el hash.
+// ─────────────────────────────────────────────────────────────────────────────
+const CODIGO_MINUTOS = 30;
+const CODIGO_INTENTOS = 5;
+const CODIGO_LETRAS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';   // sin 0/O, 1/I/L
+
+app.post('/auth/recuperar', limiteRecuperar, async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const usuario = String(req.body?.usuario || '').trim().slice(0, 100);
+  if (!usuario) return res.status(400).json({ success: false, message: 'Escribe tu usuario.' });
+  // Misma respuesta exista o no el usuario: no se confirma a un extraño qué cuentas hay.
+  const ok = { success: true, message: 'Si el usuario existe, la solicitud ya le llegó al administrador.' };
+  try {
+    await ensureUsuariosSchema();
+    const { rows } = await pgPool.query('SELECT id, usuario, nombre FROM usuarios WHERE lower(usuario) = lower($1) AND activo = true', [usuario]);
+    const u = rows[0];
+    if (u) {
+      await pgPool.query(
+        `INSERT INTO usuarios_contrasenas (tipo, estado, usuario_id, usuario, nombre, ip, navegador)
+         SELECT 'RECUPERACION','PENDIENTE',$1::bigint,$2,$3,$4,$5
+         WHERE NOT EXISTS (SELECT 1 FROM usuarios_contrasenas WHERE usuario_id = $1::bigint AND tipo = 'RECUPERACION'
+           AND (estado = 'PENDIENTE' OR (estado = 'CODIGO_ENVIADO' AND codigo_expira > now())))`,
+        [u.id, u.usuario, u.nombre || null, req.ip || null, navegadorDe(req)]);
+    }
+    res.json(ok);
+  } catch (e) { console.error('❌ /auth/recuperar:', e); res.status(500).json({ success: false, message: 'No se pudo enviar la solicitud.' }); }
+});
+
+app.post('/auth/recuperar/cambiar', limiteRecuperar, async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const usuario = String(req.body?.usuario || '').trim();
+  const codigo = String(req.body?.codigo || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const nueva = String(req.body?.nueva || '');
+  if (!usuario || !codigo || !nueva) return res.status(400).json({ success: false, message: 'Faltan datos.' });
+  const noVale = () => res.status(400).json({ success: false, message: 'El código no es válido o ya venció. Pídele uno nuevo al administrador.' });
+  let client;
+  try {
+    await ensureUsuariosSchema();
+    const { rows: us } = await pgPool.query('SELECT * FROM usuarios WHERE lower(usuario) = lower($1) AND activo = true', [usuario]);
+    const u = us[0];
+    // La clave se revisa antes que el código para no gastarle un intento por una clave débil.
+    const mal = claveInvalida(nueva, u || { usuario });
+    if (mal) return res.status(400).json({ success: false, message: mal });
+    // El intento se cuenta ANTES de comparar y en una sola sentencia: no se puede burlar en paralelo.
+    const { rows } = u ? await pgPool.query(
+      `UPDATE usuarios_contrasenas SET intentos = intentos + 1
+       WHERE id = (SELECT id FROM usuarios_contrasenas WHERE usuario_id = $1 AND tipo = 'RECUPERACION' AND estado = 'CODIGO_ENVIADO' ORDER BY id DESC LIMIT 1)
+         AND estado = 'CODIGO_ENVIADO' AND codigo_expira > now() AND intentos < $2
+       RETURNING id, codigo_hash`, [u.id, CODIGO_INTENTOS]) : { rows: [] };
+    const sol = rows[0];
+    const coincide = await bcrypt.compare(codigo, sol?.codigo_hash || HASH_FALSO);
+    if (!u || !sol || !coincide) return noVale();
+
+    const hash = await bcrypt.hash(nueva, 10);
+    client = await pgPool.connect();
+    await client.query('BEGIN');
+    const usado = await client.query(
+      `UPDATE usuarios_contrasenas SET estado = 'COMPLETADO', completado_en = now(), codigo_hash = NULL, ip_cambio = $2
+       WHERE id = $1 AND estado = 'CODIGO_ENVIADO'`, [sol.id, req.ip || null]);
+    if (!usado.rowCount) { await client.query('ROLLBACK'); return noVale(); }
+    await client.query('UPDATE usuarios SET password_hash = $1, debe_cambiar_password = false, password_cambiada_en = $3, actualizado_en = now() WHERE id = $2', [hash, u.id, new Date()]);
+    await client.query('COMMIT');
+    invalidarSesiones();
+    limpiarFallos(usuario, req.ip);
+    res.json({ success: true });
+  } catch (e) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    console.error('❌ /auth/recuperar/cambiar:', e); res.status(500).json({ success: false, message: 'No se pudo cambiar la contraseña.' });
+  } finally { if (client) client.release(); }
+});
+
+// GET /usuarios/recuperaciones — solicitudes e historial de cambios de contraseña (solo admin).
+app.get('/usuarios/recuperaciones', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    await ensureUsuariosSchema();
+    const { rows } = await pgPool.query(`
+      SELECT c.id, c.tipo, c.usuario, c.nombre, u.rol, u.sede, c.solicitado_en, c.ip, c.navegador,
+             c.atendido_por, c.atendido_en, c.codigo_expira, c.intentos, c.completado_en,
+             CASE WHEN c.estado = 'CODIGO_ENVIADO' AND (c.codigo_expira <= now() OR c.intentos >= ${CODIGO_INTENTOS}) THEN 'VENCIDO' ELSE c.estado END AS estado
+      FROM usuarios_contrasenas c LEFT JOIN usuarios u ON u.id = c.usuario_id
+      ORDER BY (c.estado = 'PENDIENTE') DESC, c.id DESC LIMIT 300`);
+    res.json(rows);
+  } catch (e) { console.error('❌ GET /usuarios/recuperaciones', e); res.status(500).json({ success: false, message: 'No se pudieron obtener las solicitudes.' }); }
+});
+
+// POST /usuarios/recuperaciones/:id/codigo — genera el código (se muestra UNA vez al admin).
+app.post('/usuarios/recuperaciones/:id/codigo', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    await ensureUsuariosSchema();
+    const codigo = Array.from({ length: 8 }, () => CODIGO_LETRAS[crypto.randomInt(CODIGO_LETRAS.length)]).join('');
+    const { rows } = await pgPool.query(
+      `UPDATE usuarios_contrasenas SET estado = 'CODIGO_ENVIADO', codigo_hash = $2, codigo_expira = now() + interval '${CODIGO_MINUTOS} minutes',
+              intentos = 0, atendido_por = $3, atendido_en = now()
+       WHERE id = $1 AND tipo = 'RECUPERACION' AND estado IN ('PENDIENTE','CODIGO_ENVIADO')
+       RETURNING usuario, nombre, codigo_expira`,
+      [parseInt(req.params.id, 10) || 0, await bcrypt.hash(codigo, 10), req.usuario?.usuario || null]);
+    if (!rows.length) return res.status(409).json({ success: false, message: 'Esa solicitud ya fue atendida.' });
+    res.set('Cache-Control', 'no-store');
+    res.json({ success: true, codigo, minutos: CODIGO_MINUTOS, ...rows[0] });
+  } catch (e) { console.error('❌ POST /usuarios/recuperaciones/:id/codigo', e); res.status(500).json({ success: false, message: 'No se pudo generar el código.' }); }
+});
+
+// POST /usuarios/recuperaciones/:id/rechazar — descarta la solicitud (y anula el código si había).
+app.post('/usuarios/recuperaciones/:id/rechazar', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    await ensureUsuariosSchema();
+    const { rowCount } = await pgPool.query(
+      `UPDATE usuarios_contrasenas SET estado = 'RECHAZADO', codigo_hash = NULL, atendido_por = $2, atendido_en = now()
+       WHERE id = $1 AND tipo = 'RECUPERACION' AND estado IN ('PENDIENTE','CODIGO_ENVIADO')`,
+      [parseInt(req.params.id, 10) || 0, req.usuario?.usuario || null]);
+    if (!rowCount) return res.status(409).json({ success: false, message: 'Esa solicitud ya fue atendida.' });
+    res.json({ success: true });
+  } catch (e) { console.error('❌ POST /usuarios/recuperaciones/:id/rechazar', e); res.status(500).json({ success: false, message: 'No se pudo rechazar la solicitud.' }); }
 });
 
 // GET /auth/marca?usuario=... — sede/rol/módulos del usuario (sin contraseña), para
 // personalizar el branding del login (incluye rol+modulos para detectar al jefe Realzza
 // general, sede 'todas', que no se reconoce solo por la sede).
-app.get('/auth/marca', async (req, res) => {
+app.get('/auth/marca', limiteMarca, async (req, res) => {
   const usuario = (req.query.usuario || '').toString().trim();
   if (!pgPool || !usuario) return res.json({});
   try {
     await ensureUsuariosSchema();
     const { rows } = await pgPool.query('SELECT sede, rol, modulos FROM usuarios WHERE lower(usuario) = lower($1) LIMIT 1', [usuario]);
     const r = rows[0];
-    res.json(r ? { sede: r.sede || '', rol: r.rol || '', modulos: r.modulos || [] } : {});
+    // Ruta pública: los módulos solo hacen falta para reconocer al jefe Realzza general.
+    const jefeGeneral = r && ['gerente', 'supervisor'].includes((r.rol || '').toLowerCase()) && (r.sede || '').toLowerCase() === 'todas';
+    res.json(r ? { sede: r.sede || '', rol: r.rol || '', modulos: jefeGeneral ? (r.modulos || []) : [] } : {});
   } catch (e) { console.error('❌ /auth/marca:', e.message); res.json({}); }
 });
 
@@ -547,6 +734,24 @@ async function ensureUsuariosSchema() {
     ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS debe_cambiar_password BOOLEAN NOT NULL DEFAULT false;
     -- Carro de reparto asignado (rol chofer): AZUL / VERDE / NARANJA.
     ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS vehiculo TEXT;
+    -- Último cambio de contraseña: los tokens de sesión anteriores dejan de valer.
+    ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS password_cambiada_en TIMESTAMPTZ;
+    -- Registro de recuperaciones ("olvidé mi contraseña") y de todo cambio de contraseña.
+    CREATE TABLE IF NOT EXISTS usuarios_contrasenas (
+      id             BIGSERIAL PRIMARY KEY,
+      tipo           TEXT NOT NULL,          -- RECUPERACION | CAMBIO_PROPIO | CAMBIO_ADMIN
+      estado         TEXT NOT NULL,          -- PENDIENTE | CODIGO_ENVIADO | COMPLETADO | RECHAZADO
+      usuario_id     BIGINT,
+      usuario        TEXT NOT NULL,
+      nombre         TEXT,
+      solicitado_en  TIMESTAMPTZ NOT NULL DEFAULT now(),
+      ip             TEXT, navegador TEXT,
+      atendido_por   TEXT, atendido_en TIMESTAMPTZ,
+      codigo_hash    TEXT, codigo_expira TIMESTAMPTZ, intentos INTEGER NOT NULL DEFAULT 0,
+      ip_cambio      TEXT, completado_en TIMESTAMPTZ
+    );
+    CREATE INDEX IF NOT EXISTS ix_usuarios_contrasenas_usr ON usuarios_contrasenas (usuario_id, id DESC);
+    ALTER TABLE usuarios_contrasenas ENABLE ROW LEVEL SECURITY;
   `);
   usuariosSchemaLista = true;
 }
@@ -588,11 +793,23 @@ async function migrarUsuariosDesdeSheet() {
   }
 }
 
+// Tras cualquier cambio de usuarios, la siguiente petición relee rol/estado de la BD.
+app.use('/usuarios', (req, res, next) => {
+  if (req.method !== 'GET') res.on('finish', invalidarSesiones);
+  next();
+});
+
 // GET /usuarios — lista (sin el hash).
 app.get('/usuarios', async (req, res) => {
   if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
   try {
     await ensureUsuariosSchema();
+    // Quien no es administrador (módulo Logística) solo recibe choferes y almaceneros, sin DNI ni permisos.
+    if (!esAdmin(req)) {
+      const { rows } = await pgPool.query(
+        `SELECT id, nombre, rol, vehiculo, activo FROM usuarios WHERE lower(rol) IN ('chofer','almacenero') ORDER BY nombre`);
+      return res.json(rows);
+    }
     const { rows } = await pgPool.query(
       'SELECT id, usuario, nombre, rol, sede, sedes, vendedor, canal, modulos, activo, dni, debe_cambiar_password, vehiculo, creado_en, actualizado_en FROM usuarios ORDER BY usuario'
     );
@@ -727,12 +944,15 @@ app.put('/usuarios/:id', async (req, res) => {
       const hash = await bcrypt.hash(b.password.toString(), 10);
       params.push(hash);
       campos.push(`password_hash = $${params.length}`);
+      params.push(new Date());
+      campos.push(`password_cambiada_en = $${params.length}`);
     }
     const { rows } = await pgPool.query(
       `UPDATE usuarios SET ${campos.join(', ')} WHERE id = $1
        RETURNING id, usuario, nombre, rol, sede, sedes, vendedor, canal, activo`, params
     );
     if (!rows.length) return res.status(404).json({ success: false, message: 'Usuario no encontrado.' });
+    if (b.password && b.password.toString().trim() !== '') await registrarCambioClave(pgPool, req, rows[0], 'CAMBIO_ADMIN', req.usuario?.usuario);
     res.json({ success: true, usuario: rows[0] });
   } catch (e) {
     if (e.code === '23505') return res.status(409).json({ success: false, message: 'Ya existe un usuario con ese nombre de acceso.' });
