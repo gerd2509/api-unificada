@@ -12,6 +12,7 @@ const {
   aplicarSeguridad, limiteLogin, limiteRecuperar, limiteMarca, firmarToken, crearRequireAuth, aplicarReglas, esAdmin,
   invalidarSesiones, cuentaBloqueada, registrarFallo, limpiarFallos,
 } = require('./_security');
+const { aplicarAlcance, registroPropio, filaPropia } = require('./_alcance');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -34,10 +35,49 @@ aplicarReglas(app, [
   { rutas: ['/usuarios/bulk-cap', '/usuarios/recuperaciones'], nivel: 'admin', metodos: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'] },
   { rutas: ['/usuarios', '/permisos', '/cap', '/gestion-call/migrar-brenda-realzza', '/gestion-call/migrar-call-a-realzza-nov'], nivel: 'admin' },
   { rutas: ['/horarios'], nivel: 'jefatura', modulos: ['horarios'] },
-  { rutas: ['/gestion-sedes-deriv/sync'], nivel: 'jefatura', modulos: ['gestion-derivaciones-sede'] },
+  { rutas: ['/gestion-sedes-deriv/sync'], nivel: 'jefatura', modulos: ['gestion-derivaciones-sede', 'atribucion-call'] },
   { rutas: ['/gestion-realzza'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion-campo'] },
   { rutas: ['/gestion-call'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion'] },
   { rutas: ['/gestion-sedes-deriv'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion-derivaciones-sede'] },
+]);
+// Qué puede LEER cada uno (ver _alcance.js). Un endpoint nuevo que no esté aquí responde 403
+// a todos menos al administrador.
+const MODS_LOGISTICA = ['logistica-registrar', 'logistica-entregas', 'logistica-calendario', 'logistica-despacho', 'logistica-rutas', 'logistica-inventario'];
+aplicarAlcance(app, [
+  { ruta: ['/permisos', '/health'], modulos: ['*'], libre: true },
+  { ruta: '/auth/cambiar-password', metodo: 'POST', modulos: ['*'] },
+  { ruta: '/usuarios', modulos: MODS_LOGISTICA, libre: true },   // solo choferes y almaceneros (ver la ruta)
+  // Nombres del CAP: los necesitan casi todas las pantallas. Sin DNI para quien no es administrador.
+  { ruta: '/cap', modulos: ['*'], forma: (d) => (Array.isArray(d) ? d.map(({ dni, ...r }) => r) : []) },
+  { ruta: '/cap/sedes', modulos: ['pago-bonos'], libre: true },
+  { ruta: '/asistencia', modulos: ['registro-asistencia'], sede: 'sede',
+    forma: (d, ctx, filtrar) => (ctx.propio ? d.filter(x => x.usuario === ctx.usuario) : filtrar(d)) },
+  { ruta: '/asistencia', metodo: 'POST', modulos: ['registro-asistencia'] },
+  { ruta: ['/horarios/reglas', '/horarios/cambios'], modulos: ['horarios', 'cierre'], libre: true },
+  { ruta: '/capacidad/:hoja', modulos: ['control-gestion-sede'], libre: true },
+  { ruta: '/data/ferre', modulos: ['gestion-call-sedes', 'agendamientos-sedes'], asesor: /^ASESOR /, sedeEnColumna: /^ASESOR /, compartir: ['agendamientos-sedes'] },
+  { ruta: ['/data/postventa', '/data/pv[a-z]+'], modulos: ['post-venta', 'gestion-post-venta'], libre: true },
+  { ruta: '/gestion-call', modulos: ['mi-panel', 'agendamientos', 'agendamientos-kommo', 'gestion', 'cierre', 'avance-cartera', 'tendencia-cartera',
+      'embudos-gestion', 'seguimiento-135', 'limpieza-bbdd'],
+    asesor: 'ASESOR CONTACT', sede: 'SEDE', dni: 'DNI CLIENTE', compartir: ['agendamientos', 'agendamientos-kommo'] },
+  { ruta: '/gestion-realzza', modulos: ['mi-panel', 'agendamientos-campo', 'gestion-campo', 'cierre', 'avance-cartera', 'tendencia-cartera', 'embudos-gestion',
+      'seguimiento-135', 'limpieza-bbdd', 'actividad-realzza', 'registro-supervisor', 'control-supervisor'],
+    asesor: 'ASESOR REALZZA', sede: 'SEDE', rz: true, cap: true, compartir: ['agendamientos-campo'] },
+  { ruta: '/gestion-sedes-deriv', modulos: ['mi-panel', 'gestion-derivaciones-sede', 'cierre-gestion-sedes'], asesor: 'asesor', sede: 'sede', identidad: 'asesor' },
+  // Registros: el asesor sale de la sesión.
+  { ruta: '/gestion-call', metodo: 'POST', modulos: ['registro-gestion'], antes: registroPropio('asesor_contact') },
+  { ruta: '/gestion-realzza', metodo: 'POST', modulos: ['registro-gestion'], antes: registroPropio('asesor_realzza') },
+  { ruta: '/gestion-sedes-deriv', metodo: 'POST', modulos: ['registro-derivaciones'], antes: registroPropio('asesor') },
+  { ruta: '/maps/optimizar', metodo: 'POST', modulos: ['gps-ruta', 'logistica-rutas'] },
+  // Ediciones: solo filas de su sede.
+  ...['PUT', 'DELETE'].flatMap(metodo => [
+    { ruta: '/gestion-realzza/:id', metodo, modulos: ['gestion-campo'],
+      antes: filaPropia('SELECT sede, asesor_realzza AS asesor FROM gestion_realzza WHERE id::text = ANY($1)', { rz: true, cap: true }) },
+    { ruta: '/gestion-call/:id', metodo, modulos: ['gestion'],
+      antes: filaPropia('SELECT sede, asesor_contact AS asesor FROM gestion_call WHERE id::text = ANY($1)') },
+    { ruta: '/gestion-sedes-deriv/:id', metodo, modulos: ['gestion-derivaciones-sede'],
+      antes: filaPropia(`SELECT sede, COALESCE(NULLIF(asesor_ferrenafe,''), asesor_lambayeque) AS asesor FROM gestion_sedes_deriv WHERE id::text = ANY($1)`) },
+  ]),
 ]);
 
 // 🐘 PostgreSQL (Neon) — para el formulario de registro de gestión.
@@ -295,11 +335,14 @@ app.get('/data/:sheetName', async (req, res) => {
     const H = headers.length;
     let first = true;
     let buf = [];
-    for (let r = 0; r < data.length; r++) {
+    const aObj = (row) => { const obj = {}; for (let i = 0; i < H; i++) obj[headers[i]] = row[i] || ''; return obj; };
+    // Usuario con alcance limitado: se filtra antes de escribir (ver _alcance.js).
+    const visibles = res.locals.filtrar ? res.locals.filtrar(data.filter(pasa), aObj) : null;
+    const total = visibles ? visibles.length : data.length;
+    for (let r = 0; r < total; r++) {
       const row = data[r];
-      if (colIdx >= 0 && !pasa(row)) continue;
-      const obj = {};
-      for (let i = 0; i < H; i++) obj[headers[i]] = row[i] || '';
+      if (!visibles && colIdx >= 0 && !pasa(row)) continue;
+      const obj = visibles ? visibles[r] : aObj(row);
       buf.push(JSON.stringify(obj));
       if (buf.length >= 500) { res.write((first ? '' : ',') + buf.join(',')); first = false; buf = []; }
     }
@@ -2276,6 +2319,7 @@ app.post('/gestion-realzza', async (req, res) => {
 // todo el array ni el string gigante en memoria → evita OOM con decenas de miles
 // de filas. compression() lo gzipa al vuelo.
 function streamJsonRows(res, rows, mapFn) {
+  if (res.locals.filtrar) { rows = res.locals.filtrar(rows, mapFn); mapFn = (r) => r; }   // solo lo que puede ver
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.write('[');
   let first = true; let buf = [];

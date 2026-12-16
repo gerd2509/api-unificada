@@ -11,6 +11,7 @@ const express = require('express');
 const compression = require('compression');
 const { Pool } = require('pg');
 const { aplicarSeguridad, crearRequireAuth, firmarTokenServicio, aplicarReglas } = require('./_security');
+const { aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede, cuerpoDeSuEquipo } = require('./_alcance');
 
 const app = express();
 const PORT = process.env.PORT || 4004;
@@ -23,19 +24,76 @@ app.use(crearRequireAuth());   // todas las rutas de este servicio exigen sesió
 // Quién puede hacer qué (validado aquí, no en el navegador). Los asesores registran; editar,
 // borrar, sincronizar y los módulos de supervisión son de jefatura o de quien tenga el módulo.
 aplicarReglas(app, [
-  { rutas: ['/gestion/sync-sedes', '/call-sedes/sync'], nivel: 'jefatura' },
+  { rutas: ['/gestion/sync-sedes'], nivel: 'jefatura', modulos: ['control-gestion-sede'] },
+  { rutas: ['/call-sedes/sync'], nivel: 'jefatura', modulos: ['control-call-sedes'] },
   { rutas: ['/gestion'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion-sede'] },
   { rutas: ['/call-sedes'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion-call-sedes'] },
   { rutas: ['/gestion-kommo'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion-kommo'] },
   { rutas: ['/control-supervisor'], nivel: 'jefatura', modulos: ['registro-supervisor', 'control-supervisor', 'gestion-supervisor'] },
   { rutas: ['/cierre-diario'], nivel: 'jefatura', modulos: ['cierre-diario-realzza'] },
-  { rutas: ['/eval-vendedor', '/eval-soporte'], nivel: 'jefatura' },
+  { rutas: ['/eval-vendedor', '/eval-soporte'], nivel: 'jefatura', modulos: ['evaluacion-vendedor'] },
   { rutas: ['/bonos-manuales'], nivel: 'jefatura', modulos: ['pago-bonos'] },
   { rutas: ['/cartera-piso'], nivel: 'jefatura', modulos: ['avance-cartera', 'tendencia-cartera'] },
   { rutas: ['/productos-inventario'], nivel: 'jefatura', modulos: ['logistica-inventario'] },
   { rutas: ['/entregas'], nivel: 'jefatura', metodos: ['PUT', 'PATCH'], roles: ['chofer', 'almacenero'],
     modulos: ['logistica-entregas', 'logistica-calendario', 'logistica-despacho', 'logistica-rutas'] },
   { rutas: ['/entregas'], nivel: 'jefatura', metodos: ['DELETE'], modulos: ['logistica-entregas'] },
+]);
+// Qué puede LEER cada uno (ver _alcance.js). Un endpoint nuevo que no esté aquí responde 403
+// a todos menos al administrador.
+const MODS_LOGISTICA = ['logistica-registrar', 'logistica-entregas', 'logistica-calendario', 'logistica-despacho', 'logistica-rutas', 'logistica-inventario'];
+const MODS_SUPERVISOR = ['registro-supervisor', 'control-supervisor', 'gestion-supervisor'];
+const ENTREGA_PROPIA = (ids) => filaPropia('SELECT sede FROM entregas WHERE id::text = ANY($1)', { porSede: true, ...(ids ? { ids } : {}) });
+const idsDelCuerpo = (req) => (Array.isArray(req.body?.ids) ? req.body.ids : []).map(x => parseInt(x, 10)).filter(Boolean);
+aplicarAlcance(app, [
+  { ruta: ['/health', '/recordatorios/mios', '/recordatorios/stream', '/push/clave-publica'], modulos: ['*'], libre: true },   // propios de la sesión
+  { ruta: ['/recordatorios/:id/visto', '/push/suscribir', '/push/desuscribir', '/push/prueba', '/cronograma/marcas'], metodo: 'POST', modulos: ['*'] },
+  { ruta: '/push/suscripciones', modulos: ['cierre-diario-realzza'],
+    forma: (d, ctx) => (ctx.propio ? [] : d.filter(x => ctx.global || (x.tiendas || []).some(t => ctx.sedeOk(t, true)))) },
+  { ruta: '/gestion', modulos: ['mi-panel', 'gestion-sede', 'control-gestion-sede', 'cierre-gestion-sedes', 'avance-cartera', 'tendencia-cartera'], asesor: 'asesor', sede: 'sede' },
+  { ruta: '/evolucion', modulos: ['control-gestion-sede'], asesor: 'asesor', sede: 'sede',
+    forma: (d, ctx, filtrar) => ({ porDia: filtrar(d.porDia), asesores: filtrar(d.asesores) }) },
+  { ruta: '/call-sedes', modulos: ['mi-panel', 'cierre-gestion-sedes', 'control-call-sedes', 'evolucion-registros', 'embudos-gestion'], asesor: 'asesor', sede: 'sede', identidad: 'asesor' },
+  { ruta: '/gestion-kommo', modulos: ['mi-panel', 'agendamientos-kommo', 'gestion-kommo', 'cierre', 'embudos-gestion', 'actividad-realzza', 'listado-kommo-realzza', 'registro-supervisor', 'control-supervisor'],
+    asesor: ['asesor', 'ASESOR CONTACT', 'ASESOR REALZZA'], sede: ['sede', 'SEDE'], cap: true, compartir: ['agendamientos-kommo'] },
+  { ruta: ['/gestion-kommo/embudo-mp', '/gestion-kommo/ventas-mp'], modulos: ['embudo-market-place'], tienda: 'tienda', libre: true },
+  { ruta: '/gestion-kommo/lead-match', metodo: 'POST', modulos: ['maduracion-leads'] },
+  { ruta: '/control-supervisor', modulos: MODS_SUPERVISOR, asesor: 'asesor', cap: true },
+  { ruta: ['/cierre-diario', '/cierre-diario/sugerido'], modulos: ['cierre-diario-realzza'], tienda: 'tienda', libre: true },
+  { ruta: '/eval-soporte', modulos: ['evaluacion-vendedor'], asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
+  { ruta: '/eval-vendedor', modulos: ['evaluacion-vendedor'], asesor: 'vendedor', cap: true,
+    forma: (d, ctx, filtrar) => {
+      const suyos = (o) => Object.fromEntries(Object.entries(o || {}).filter(([v]) => filtrar([{ vendedor: v }]).length));
+      return { ...d, evaluaciones: filtrar(d.evaluaciones), soporte: suyos(d.soporte), embudo: suyos(d.embudo) };
+    } },
+  { ruta: '/bonos-manuales', modulos: ['pago-bonos'], asesor: 'asesor', cap: true },
+  { ruta: '/cartera-piso/meses', modulos: ['tendencia-cartera', 'avance-cartera'], libre: true },
+  { ruta: '/cartera-piso/:anio/:mes', modulos: ['tendencia-cartera', 'avance-cartera'], asesor: 'asesor', sede: 'sede' },
+  { ruta: '/entregas', modulos: MODS_LOGISTICA, sede: 'sede', porSede: true },
+  { ruta: '/productos-inventario', modulos: MODS_LOGISTICA, libre: true },
+  // Registros: el asesor sale de la sesión.
+  { ruta: '/gestion', metodo: 'POST', modulos: ['registro-gestion'], antes: registroPropio('asesor') },
+  { ruta: '/call-sedes', metodo: 'POST', modulos: ['registro-market-place'], antes: registroPropio('asesor') },
+  { ruta: '/gestion-kommo', metodo: 'POST', modulos: ['registro-kommo'], antes: registroPropio('asesor') },
+  { ruta: '/gestion-cobranza', metodo: 'POST', modulos: ['registro-cobranza'], antes: registroPropio() },
+  { ruta: '/entregas', metodo: 'POST', modulos: ['logistica-registrar', 'logistica-entregas'], antes: registroPropio() },
+  { ruta: '/control-supervisor', metodo: 'POST', modulos: MODS_SUPERVISOR, antes: registroPropio() },
+  // Ediciones: solo filas de su sede.
+  { ruta: '/cierre-diario', metodo: 'POST', modulos: ['cierre-diario-realzza'], antes: cuerpoDeSuSede('tienda', true) },
+  { ruta: ['/eval-vendedor', '/eval-soporte'], metodo: 'POST', modulos: ['evaluacion-vendedor'], antes: cuerpoDeSuEquipo('vendedor', 'tienda') },
+  { ruta: '/eval-soporte/:id', metodo: 'DELETE', modulos: ['evaluacion-vendedor'],
+    antes: filaPropia('SELECT tienda AS sede, vendedor AS asesor FROM eval_soporte WHERE id::text = ANY($1)', { rz: true, cap: true }) },
+  { ruta: '/cartera-piso/:anio/:mes', metodo: 'PUT', modulos: ['tendencia-cartera', 'avance-cartera'], soloGlobal: true },
+  { ruta: '/cartera-piso/:anio/:mes', metodo: 'DELETE', modulos: ['tendencia-cartera', 'avance-cartera'], soloGlobal: true },
+  ...['PUT', 'DELETE'].flatMap(metodo => [
+    { ruta: '/gestion/:id', metodo, modulos: ['gestion-sede'], antes: filaPropia('SELECT sede, asesor FROM gestion WHERE id::text = ANY($1)') },
+    { ruta: '/call-sedes/:id', metodo, modulos: ['gestion-call-sedes'], antes: filaPropia('SELECT sede, asesor FROM gestion_call_sedes WHERE id::text = ANY($1)') },
+    { ruta: '/gestion-kommo/:id', metodo, modulos: ['gestion-kommo'], antes: filaPropia('SELECT sede, asesor FROM gestion_kommo WHERE id::text = ANY($1)', { cap: true }) },
+    { ruta: '/control-supervisor/:id', metodo, modulos: MODS_SUPERVISOR, antes: filaPropia('SELECT NULL AS sede, asesor FROM control_supervisor WHERE id::text = ANY($1)', { cap: true }) },
+    { ruta: '/bonos-manuales/:id', metodo, modulos: ['pago-bonos'], soloGlobal: true },
+    { ruta: '/entregas/:id', metodo, modulos: MODS_LOGISTICA, antes: ENTREGA_PROPIA() },
+  ]),
+  { ruta: ['/entregas/entregar', '/entregas/reprogramar', '/entregas/asignar-vehiculo', '/entregas/asignar-almacenero'], metodo: 'PATCH', modulos: MODS_LOGISTICA, antes: ENTREGA_PROPIA(idsDelCuerpo) },
 ]);
 
 // Token de SERVICIO para las llamadas internas a sheets.js (GET /data/sedes,
@@ -960,8 +1018,10 @@ app.get('/gestion-kommo', async (req, res) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.write('[');
     let first = true; let buf = [];
-    for (let i = 0; i < rows.length; i++) {
-      buf.push(JSON.stringify(mapFn(rows[i])));
+    const filas = res.locals.filtrar ? res.locals.filtrar(rows, mapFn) : null;   // solo lo que puede ver
+    const total = filas ? filas.length : rows.length;
+    for (let i = 0; i < total; i++) {
+      buf.push(JSON.stringify(filas ? filas[i] : mapFn(rows[i])));
       if (buf.length >= 500) { res.write((first ? '' : ',') + buf.join(',')); first = false; buf = []; }
     }
     if (buf.length) res.write((first ? '' : ',') + buf.join(','));

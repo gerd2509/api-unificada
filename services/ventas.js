@@ -19,6 +19,7 @@ const XLSX = require('xlsx');
 const { Pool } = require('pg');
 const { AsyncLocalStorage } = require('async_hooks');
 const { aplicarSeguridad, crearRequireAuth, aplicarReglas } = require('./_security');
+const { aplicarAlcance, filaPropia, cuerpoDeSuSede, carteraBD, compradoresBD, anioMes, normSede: claveSede, normDni } = require('./_alcance');
 
 const app = express();
 const PORT = process.env.PORT || 4003;
@@ -31,7 +32,83 @@ app.use(crearRequireAuth());   // todas las rutas de este servicio exigen sesió
 aplicarReglas(app, [
   { rutas: ['/ventas/import', '/ventas-call/import', '/ventas-realzza/import', '/margen-ventas/import',
             '/leads-kommo-call/import', '/leads-kommo-realzza/import', '/meta-sede', '/meta-tipo-base'], nivel: 'admin' },
-  { rutas: ['/'], nivel: 'jefatura', modulos: ['atribucion-call', 'avance-metas', 'avance-cartera', 'concrecion-cartera', 'listado-kommo-realzza'] },
+  { rutas: ['/ventas-call', '/ventas-realzza', '/ventas-sedes'], nivel: 'jefatura', modulos: ['atribucion-call'] },
+  { rutas: ['/metas-avance'], nivel: 'jefatura', modulos: ['avance-metas', 'avance-cartera'] },
+  { rutas: ['/cartera-mensual'], nivel: 'jefatura', modulos: ['concrecion-cartera'] },
+  { rutas: ['/leads-kommo-realzza'], nivel: 'jefatura', modulos: ['listado-kommo-realzza'] },
+]);
+// Qué puede LEER cada uno (ver _alcance.js). Un endpoint nuevo que no esté aquí responde 403
+// a todos menos al administrador.
+const CV_PROPIA = filaPropia('SELECT sede, vendedor AS asesor FROM ventas WHERE codigo_cv::text = ANY($1)');
+const LEAD_PROPIO = { rz: true };
+const metaDeSuSede = (clave, ctx) => String(clave || '').split(':').some(p => ctx.claves.some(k => claveSede(p) === k));
+aplicarAlcance(app, [
+  { ruta: '/health', modulos: ['*'], libre: true },
+  // Ventas de las sedes. Con Avance de Cartera se suman las de los clientes de SU cartera que
+  // compraron en otra sede (el cuadro las muestra como "cerradas en otra sede").
+  { ruta: '/ventas', modulos: ['mi-panel', 'ventas-sedes', 'pizarra-metas', 'avance-cartera', 'tendencia-cartera', 'comparativo-cartera-ventas', 'concrecion-cartera', 'pago-bonos'],
+    asesor: 'vendedor', sede: 'sede', dni: 'doc_identidad', identidad: 'vendedor' },
+  { ruta: '/ventas/compras-previas', modulos: ['avance-cartera', 'tendencia-cartera'],
+    antes: async (req, ctx) => {
+      if (ctx.propio) return false;
+      if (ctx.global) return;
+      const [anio, mes] = anioMes(req), k = ctx.claves.join(',');
+      const [a, b] = await Promise.all([carteraBD(k, anio, mes), compradoresBD(k, anio, mes)]);
+      ctx.dnisSede = new Set([...a, ...b]);
+    },
+    forma: (d, ctx) => (ctx.global ? d : d.filter(x => ctx.dnisSede.has(normDni(x.dni)))) },
+  { ruta: '/ventas/evolutivo', modulos: ['ventas-sedes'], sede: 'sede' },
+  { ruta: '/ventas-call', modulos: ['mi-panel', 'ventas', 'avance-cartera', 'tendencia-cartera', 'embudos-gestion', 'seguimiento-135', 'maduracion-leads', 'ventas-comparativo',
+      'comparativo-cartera-ventas', 'pago-bonos'],
+    asesor: 'vendedor', sede: 'sede', dni: 'doc_identidad', identidad: 'vendedor', usaCC: true },
+  { ruta: '/ventas-realzza', modulos: ['mi-panel', 'embudos-gestion', 'seguimiento-135', 'maduracion-leads', 'ventas-comparativo', 'comparativo-cartera-ventas', 'avance-cartera', 'tendencia-cartera', 'pago-bonos'],
+    asesor: 'vendedor', sede: 'sede', identidad: 'vendedor' },
+  { ruta: '/ventas-realzza/por-cc', modulos: ['mi-panel'], asesor: 'asesor_venta', sede: 'sede', identidad: 'cc', siempreMio: true, usaCC: true },
+  { ruta: '/ventas-sedes/sueldo', modulos: ['mi-panel'], identidad: 'vendedor', siempreMio: true, libre: true },
+  { ruta: ['/ventas-call/atribucion', '/ventas-call/buscar', '/ventas-realzza/atribucion', '/ventas-realzza/buscar', '/ventas-sedes/buscar'],
+    modulos: ['atribucion-call'], asesor: 'vendedor', sede: 'sede' },
+  { ruta: '/ventas-sedes/atribucion', modulos: ['atribucion-call', 'avance-metas', 'embudos-gestion'], asesor: 'vendedor', sede: 'sede' },
+  { ruta: '/ventas-realzza/modulo', modulos: ['ventas-campo', 'listado-kommo-realzza', 'embudos-gestion', 'seguimiento-135', 'avance-metas', 'ventas-comparativo', 'pago-bonos'],
+    asesor: 'vendedor', sede: 'sede' },
+  { ruta: '/ventas-realzza/motos-vendedor', modulos: ['evaluacion-vendedor'], asesor: 'vendedor', cap: true,
+    forma: (d, ctx, filtrar) => ({ ...d, rows: filtrar(d.rows) }) },
+  { ruta: '/ventas-realzza/ventas-cliente', modulos: ['cierre'], asesor: 'vendedor', sede: 'sede',
+    forma: (d, ctx, filtrar) => ({ ...d, rows: filtrar(d.rows) }) },
+  { ruta: ['/ventas-realzza/motos-fuente', '/ventas-realzza/evolutivo'], modulos: ['ventas-campo'], tienda: 'tienda', libre: true },
+  { ruta: '/meta-tipo-base', modulos: ['ventas-campo', 'avance-metas'], libre: true },
+  { ruta: '/margen-ventas', modulos: ['ventas-sedes', 'ventas-campo', 'pizarra-metas'], asesor: 'vendedor', sede: 'sede' },
+  { ruta: ['/avance-sedes', '/avance-vendedor'], modulos: ['avance-metas'], asesor: 'vendedor', sede: 'sede' },
+  { ruta: '/metas-avance', modulos: ['avance-metas', 'avance-cartera', 'tendencia-cartera'],
+    forma: (d, ctx) => (ctx.propio ? {} : ctx.global ? d
+      : Object.fromEntries(Object.entries(d).filter(([k]) => metaDeSuSede(k, ctx) || /call-center/.test(k)))) },
+  { ruta: ['/reporte-global', '/reporte-global-detalle', '/reporte-global-motos', '/margen-linea-sede'], modulos: ['reporte-global'], asesor: 'vendedor', sede: 'sede' },
+  { ruta: '/margen-producto', modulos: ['ventas-x-tipo-producto'], asesor: 'vendedor', sede: 'sede' },
+  { ruta: '/ventas-linea-asesor', modulos: ['ventas-linea', 'evolutivo-asesor'], asesor: 'asesor', cap: true,
+    forma: (d, ctx, filtrar) => ({ ...d, rows: filtrar(d.rows) }) },
+  { ruta: '/productos', modulos: ['logistica-registrar', 'logistica-entregas', 'logistica-calendario', 'logistica-despacho', 'logistica-rutas', 'logistica-inventario'], libre: true },
+  { ruta: '/cartera-mensual/meses', modulos: ['concrecion-cartera'], libre: true },
+  { ruta: ['/cartera-mensual', '/cartera-mensual/snapshot'], modulos: ['concrecion-cartera'], asesor: 'vendedor', sede: 'sede' },
+  // Leads Kommo. Los de Realzza se acotan por tienda; los de Call no tienen sede.
+  { ruta: ['/leads-kommo-realzza', '/leads-kommo-realzza/por-asesor'], modulos: ['maduracion-leads'], tienda: 'tienda', libre: true },
+  { ruta: '/leads-kommo-realzza/detalle', modulos: ['embudos-gestion'], tienda: 'tienda', libre: true },
+  { ruta: ['/leads-kommo-realzza/listado', '/leads-kommo-realzza/inicio-cuenta', '/leads-kommo-realzza/auditoria/lotes'], modulos: ['listado-kommo-realzza'], tienda: 'tienda', libre: true },
+  { ruta: '/leads-kommo-realzza/sync-kommo/estado', modulos: ['listado-kommo-realzza'], libre: true },
+  { ruta: '/leads-kommo-realzza/auditoria/lotes/:id', modulos: ['listado-kommo-realzza'], libre: true,
+    antes: filaPropia('SELECT tienda AS sede FROM auditoria_kommo_lotes WHERE id::text = ANY($1)', LEAD_PROPIO) },
+  { ruta: ['/leads-kommo-call', '/leads-kommo-call/por-asesor'], modulos: ['maduracion-leads'], libre: true },
+  { ruta: '/leads-kommo-call/detalle', modulos: ['embudos-gestion'], forma: (d, ctx) => (ctx.global && !ctx.propio ? d : []) },
+  // Escrituras: solo sobre ventas, metas y lotes de su sede; lo que toca a todas, solo jefatura general.
+  { ruta: ['/ventas-call/:codigo', '/ventas-realzza/:codigo', '/ventas-sedes/:codigo'], metodo: 'PUT', modulos: ['atribucion-call'], antes: CV_PROPIA },
+  { ruta: ['/ventas-call/cruzar', '/ventas-call/consolidar', '/ventas-realzza/cruzar', '/ventas-realzza/consolidar'], metodo: 'POST', modulos: ['atribucion-call'], soloGlobal: true },
+  { ruta: '/ventas-sedes/cruzar', metodo: 'POST', modulos: ['atribucion-call'], antes: (req, ctx) => !ctx.propio && ctx.sedeOk(req.query.sede) },
+  { ruta: '/metas-avance', metodo: 'PUT', modulos: ['avance-metas', 'avance-cartera'], antes: (req, ctx) => !ctx.propio && (ctx.global || metaDeSuSede(req.body?.clave, ctx)) },
+  { ruta: '/cartera-mensual/import', metodo: 'POST', modulos: ['concrecion-cartera'], soloGlobal: true },
+  { ruta: '/cartera-mensual/snapshot', metodo: 'POST', modulos: ['concrecion-cartera'], soloGlobal: true },
+  { ruta: '/leads-kommo-realzza/auditoria/sortear', metodo: 'POST', modulos: ['listado-kommo-realzza'], antes: cuerpoDeSuSede('tienda', true) },
+  { ruta: '/leads-kommo-realzza/auditoria/lotes/:id/sincronizar', metodo: 'POST', modulos: ['listado-kommo-realzza'],
+    antes: filaPropia('SELECT tienda AS sede FROM auditoria_kommo_lotes WHERE id::text = ANY($1)', { rz: true, ids: (req) => [req.path.split('/')[4]] }) },
+  ...['PUT', 'DELETE'].map(metodo => ({ ruta: '/leads-kommo-realzza/auditoria/leads/:id', metodo, modulos: ['listado-kommo-realzza'],
+    antes: filaPropia('SELECT l.tienda AS sede FROM auditoria_kommo_leads k JOIN auditoria_kommo_lotes l ON l.id = k.lote_id WHERE k.id::text = ANY($1)', LEAD_PROPIO) })),
 ]);
 
 // 🐘 PostgreSQL (Neon) — misma cadena que el monolito (variable DATABASE_URL).
@@ -796,16 +873,7 @@ registrarCanal('realzza', 'ventas-realzza');
 // ─────────────────────────────────────────────────────────────────────────────
 const DERIV_MOTIVOS = ['VENTA DERIVADA PARA CIERRE A SEDE', 'VISITARÁ TIENDA', 'SE ENVIÓ A ASESOR VISITA A DOMICILIO'];
 // Mapa nombre del asesor Call → código CC (fuente: lista de asesores del dashboard).
-// Debe incluir a TODOS los asesores Call; si falta uno, sus derivaciones no se atribuyen.
-const ASESORES_CC = [
-  ['MORETO DELGADO PATRICIA ESTEFANY', 'CC1'], ['VALDERA PISCOYA DEXY ROSARIO', 'CC2'], ['UCHOFEN VIGO FELICITA', 'CC3'],
-  ['QUISPE FONSECA KAREN AIMEE', 'CC5'], ['MORALES ÑIQUE MARIA CANDELARIA', 'CC6'],
-  ['CHANTA CAMPOS KELLY KARINTIA', 'CC8'], ['SAMAME HUAMAN ARIADNE', 'CC11'],
-  ['BERNAL BAZAN BRENDA NICOLL', 'CC12'], ['CARBONEL GUERRERO FRANCIS JHON', 'CC13'],
-  ['TORRES ALVARADO JUDY ESMERALDA', 'CC15'], ['BONILLA CHUMACERO VILMA ROSSMERY', 'CC16'],
-  ['SANDOVAL OTINIANO JUANA DEL PILAR', 'CC19'], ['CHANAME SOTO ANITA NOEMI', 'CC21'],
-  ['BERNAL BAZAN FABRICIO ROLANDO', 'CC22'], ['RUIZ SAMPEN LUCRECIA NOEMI', 'CC26'],
-];
+const { ASESORES_CC } = require('./_asesores');
 const MAPA_SQL = `mapa(nombre, cc) AS (VALUES ${ASESORES_CC.map(([n, c]) => `('${n.replace(/'/g, "''")}','${c}')`).join(',')})`;
 
 // Subconjunto de ASESORES_CC que SIGUE activo en Call Center (CC1, CC2, CC5, CC6, CC15,

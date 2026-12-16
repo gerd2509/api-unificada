@@ -9,6 +9,7 @@ const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const jwt = require('jsonwebtoken');
 const { Pool } = require('pg');
+const { usarPool, modulosDe, limpiarAlcance } = require('./_alcance');
 
 // Firma los tokens de sesión (JWT) y los de servicio (llamadas internas entre
 // microservicios). OBLIGATORIO en producción — sin esto el servidor no arranca,
@@ -164,6 +165,7 @@ const poolSesion = process.env.DATABASE_URL
   ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 2 })
   : null;
 if (poolSesion) poolSesion.on('error', (e) => console.error('⚠️ pool de sesión:', e.message));
+usarPool(poolSesion);
 const SESION_TTL_MS = 30 * 1000;
 const sesiones = new Map();   // usuario (minúsculas) → { t, u }
 
@@ -189,7 +191,7 @@ async function usuarioVigente(usuario) {
   }
 }
 /** Olvida lo cacheado (llamar al crear/editar/borrar usuarios o cambiar contraseñas). */
-function invalidarSesiones() { sesiones.clear(); }
+function invalidarSesiones() { sesiones.clear(); limpiarAlcance(); }
 
 const rolDe = (req) => String(req.usuario?.rol || '').trim().toLowerCase();
 const esAdmin = (req) => !!req.usuario?.servicio || rolDe(req) === 'admin';
@@ -198,18 +200,20 @@ const ESCRITURA = ['POST', 'PUT', 'PATCH', 'DELETE'];
 
 /** Reglas por rol, aplicadas en el SERVIDOR. Van después de crearRequireAuth y antes de las rutas.
  *   nivel 'admin'    → solo administrador.
- *   nivel 'jefatura' → admin / gerente / supervisor / jefe de almacén.
+ *   nivel 'jefatura' → admin / gerente / supervisor / jefe de almacén (y con el módulo, si hay `modulos`).
  *  `roles`: otros roles que también pasan (p. ej. chofer).
- *  `modulos`: además entra quien tenga alguno de esos módulos asignado en Seguridad.
+ *  `modulos`: hay que tener asignado alguno de esos módulos en Seguridad.
  *  `metodos`: por defecto solo los que escriben (POST/PUT/PATCH/DELETE). */
 function aplicarReglas(app, reglas) {
   for (const { rutas, nivel, metodos = ESCRITURA, modulos = [], roles = [] } of reglas) {
     app.use(rutas, (req, res, next) => {
       if (!metodos.includes(req.method) || esAdmin(req)) return next();
-      if (nivel === 'jefatura' && ROLES_JEFATURA.includes(rolDe(req))) return next();
-      if (roles.includes(rolDe(req))) return next();
-      const suyos = Array.isArray(req.usuario?.modulos) ? req.usuario.modulos : [];
-      if (modulos.some(m => suyos.includes(m))) return next();
+      // Con `modulos`, ser de jefatura no basta: hay que tener alguno de esos módulos.
+      const suyos = req.usuario?.modulosEfectivos || [];
+      const pasa = modulos.length
+        ? roles.includes(rolDe(req)) || modulos.some(m => suyos.includes(m))
+        : nivel === 'jefatura' && ROLES_JEFATURA.includes(rolDe(req));
+      if (pasa) { req.reglaOk = true; return next(); }
       console.warn(`🚫 Acceso denegado: ${req.usuario?.usuario || '?'} (${rolDe(req) || 'sin rol'}) ${req.method} ${req.baseUrl}${req.path}`);
       res.status(403).json({ success: false, message: 'No tienes permiso para hacer esto.' });
     });
@@ -233,15 +237,18 @@ function crearRequireAuth(rutasPublicas = []) {
     try { datos = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }); } catch (e) { return invalida(); }
     if (!datos.servicio) {
       if (!poolSesion) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
-      let vigente;
-      try { vigente = await usuarioVigente(datos.usuario); } catch (e) {
+      let vigente, modulosEfectivos;
+      try {
+        vigente = await usuarioVigente(datos.usuario);
+        if (vigente) modulosEfectivos = await modulosDe(vigente);
+      } catch (e) {
         console.error('❌ No se pudo validar la sesión:', e.message);
         return res.status(503).json({ success: false, message: 'No se pudo validar tu sesión. Intenta de nuevo.' });
       }
       // Dado de baja, o token anterior al último cambio de contraseña.
       if (!vigente || (datos.iat || 0) < vigente.claveDesde) return invalida();
       const { claveDesde, ...actual } = vigente;
-      datos = { ...datos, ...actual };
+      datos = { ...datos, ...actual, modulosEfectivos };
     }
     req.usuario = datos;
     next();

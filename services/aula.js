@@ -12,6 +12,7 @@ const compression = require('compression');
 const multer = require('multer');
 const { Pool } = require('pg');
 const { aplicarSeguridad, crearRequireAuth, aplicarReglas } = require('./_security');
+const { aplicarAlcance, forzar } = require('./_alcance');
 
 const app = express();
 const PORT = process.env.PORT || 4005;
@@ -23,6 +24,20 @@ app.use(crearRequireAuth());   // todas las rutas de este servicio exigen sesió
 // /admin: contenido y preguntas CON sus respuestas correctas → también se protege la lectura.
 aplicarReglas(app, [
   { rutas: ['/admin'], nivel: 'admin', metodos: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'], modulos: ['aula-virtual-admin'] },
+]);
+// El progreso y los exámenes son siempre de quien inició sesión: el `vendedor` que mande el
+// navegador se ignora (salvo el administrador, que puede revisar el de otros).
+const AULA = ['aula-virtual', 'aula-virtual-admin'];
+const soyYo = (req, ctx) => {
+  forzar(req, { vendedor: ctx.nombrePropio });
+  if (req.method === 'POST') req.body = { ...(req.body || {}), vendedor: ctx.nombrePropio };
+};
+aplicarAlcance(app, [
+  { ruta: '/health', modulos: ['*'], libre: true },
+  { ruta: '/admin/.+', modulos: ['aula-virtual-admin'], libre: true },
+  { ruta: ['/cursos', '/cursos/:id/lecciones', '/mi-progreso'], modulos: AULA, libre: true, antes: soyYo },
+  { ruta: ['/lecciones/:id', '/lecciones/:id/examen', '/ranking'], modulos: AULA, libre: true },
+  { ruta: ['/lecciones/:id/visto', '/lecciones/:id/examen'], metodo: 'POST', modulos: AULA, antes: soyYo },
 ]);
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 40 * 1024 * 1024 } });
