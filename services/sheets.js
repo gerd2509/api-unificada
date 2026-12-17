@@ -2337,13 +2337,30 @@ function streamJsonRows(res, rows, mapFn) {
 // memoria del proceso puede tumbarlo (heap OOM, el mismo caso que /gestion). 4 pantallas
 // (Agendamientos Call/KOMMO/Campo, Control Supervisor) la llaman sin filtro vía los alias
 // getSheetData()/getSheetDataCampo(); por eso se acota por defecto a los últimos 90 días.
+// ?agendaDia=YYYY-MM-DD (Agendamientos): solo los agendamientos cuya FECHA DE INTERÉS es ese
+// día + las gestiones POSTERIORES de esos mismos DNI (lo único que el módulo usa para decidir
+// Atendido/Reagendado/Vigente). Antes se bajaban 90 días completos (~34 MB en Realzza).
+function condAgendaDia(tabla, dia, params, cond) {
+  params.push(dia); const p = params.length;
+  cond.push(`id IN (
+    WITH ag AS (
+      SELECT id, TRIM(dni_cliente) AS dni, marca_temporal FROM ${tabla}
+      WHERE UPPER(TRIM(motivo_interes)) = 'CONSULTARÁ - AGENDAR PARA RESPUESTA (INTERNO)'
+        AND (CASE WHEN TRIM(fecha_interes_agendamiento) ~ '^\\d{1,2}/\\d{1,2}/\\d{4}'
+             THEN to_date(substring(TRIM(fecha_interes_agendamiento) from '^\\d{1,2}/\\d{1,2}/\\d{4}'), 'DD/MM/YYYY') END) = $${p}::date)
+    SELECT id FROM ag
+    UNION
+    SELECT g.id FROM ${tabla} g JOIN ag ON ag.dni <> '' AND TRIM(g.dni_cliente) = ag.dni AND g.marca_temporal > ag.marca_temporal)`);
+}
+
 app.get('/gestion-realzza', async (req, res) => {
   if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
   try {
     await ensureGestionRealzzaSchema();
     let desde = req.query.desde ? String(req.query.desde) : '';
     const hasta = req.query.hasta ? String(req.query.hasta) : '';
-    if (!desde && !hasta) {
+    const agendaDia = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.agendaDia || '')) ? String(req.query.agendaDia) : '';
+    if (!desde && !hasta && !agendaDia) {
       const d = new Date(); d.setDate(d.getDate() - 90);
       desde = d.toISOString().slice(0, 10);
     }
@@ -2362,6 +2379,7 @@ app.get('/gestion-realzza', async (req, res) => {
     }
     if (desde) { params.push(`${desde} 00:00:00`); cond.push(`marca_temporal >= $${params.length}`); }
     if (hasta) { params.push(`${hasta} 23:59:59`); cond.push(`marca_temporal <= $${params.length}`); }
+    if (agendaDia) condAgendaDia('gestion_realzza', agendaDia, params, cond);
     const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
     const { rows } = await pgPool.query(
       `SELECT * FROM gestion_realzza ${where} ORDER BY marca_temporal DESC NULLS LAST`, params);
@@ -2611,13 +2629,15 @@ app.get('/gestion-call', async (req, res) => {
     await ensureGestionCallSchema();
     let desde = req.query.desde ? String(req.query.desde) : '';
     const hasta = req.query.hasta ? String(req.query.hasta) : '';
-    if (!desde && !hasta) {
+    const agendaDia = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.agendaDia || '')) ? String(req.query.agendaDia) : '';
+    if (!desde && !hasta && !agendaDia) {
       const d = new Date(); d.setDate(d.getDate() - 90);
       desde = d.toISOString().slice(0, 10);
     }
     const cond = []; const params = [];
     if (desde) { params.push(`${desde} 00:00:00`); cond.push(`marca_temporal >= $${params.length}`); }
     if (hasta) { params.push(`${hasta} 23:59:59`); cond.push(`marca_temporal <= $${params.length}`); }
+    if (agendaDia) condAgendaDia('gestion_call', agendaDia, params, cond);
     const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
     const { rows } = await pgPool.query(`SELECT * FROM gestion_call ${where} ORDER BY marca_temporal DESC NULLS LAST`, params);
     streamJsonRows(res, rows, gcRowToSheet);

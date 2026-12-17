@@ -125,8 +125,9 @@ if (pgPool) pgPool.on('error', (err) => console.error('⚠️ pgPool (ventas) er
 // del año, iguales para todos los usuarios). La 1ª petición va a Postgres/Supabase y
 // las siguientes dentro del TTL se sirven de memoria → MENOS EGRESS de Supabase y
 // respuestas más rápidas. Se invalida en cada escritura (import/consolidar/cruzar/PUT/
-// metas). Bypass puntual con ?fresh=1. TTL por env (def. 60s).
-const DB_CACHE_TTL_MS = parseInt(process.env.DB_CACHE_TTL_MS || '60000', 10);
+// metas). Bypass puntual con ?fresh=1. TTL por env (def. 5 min; con 60 s casi toda visita
+// llegaba en frío: Ventas Realzza/año tardaba 20-40 s. Las escrituras limpian la caché igual).
+const DB_CACHE_TTL_MS = parseInt(process.env.DB_CACHE_TTL_MS || '300000', 10);
 const queryCache = new Map(); // key -> { ts, data }
 function cacheGet(key) {
   const hit = queryCache.get(key);
