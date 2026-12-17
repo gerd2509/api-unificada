@@ -308,6 +308,13 @@ function asesorDeFila(row, sede) {
   for (const c of SEDES_ASESOR_COLS) { const v = txt(row[`ASESOR DE VENTA ${c}`]); if (v) return v; }
   return '';
 }
+// Nombres mal escritos en las opciones del formulario de sedes → nombre correcto del CAP.
+// Se corrige al guardar; la huella (hash_row) usa el nombre tal cual viene, para no duplicar.
+const CORRECCION_ASESOR_SEDES = {
+  'ALVITES VILCACHAGUA MILUSKA KATIUZKA': 'ALVITES VILCACHAGUA MILIUSKA KATIUZCA',
+};
+const corregirAsesorSede = (v) => CORRECCION_ASESOR_SEDES[txt(v).toUpperCase().replace(/\s+/g, ' ')] || v;
+
 function mapGestionSedeSheet(row) {
   const sede = txt(row['TIENDA SEDE']);
   const asesor = asesorDeFila(row, sede);
@@ -319,7 +326,7 @@ function mapGestionSedeSheet(row) {
   const valorNum = Number(txt(row['VALOR DE LA VENTA']).replace(/[^0-9.]/g, ''));
   return {
     marca_temporal: parseMarcaSheet(raw),
-    dni_cliente: dni, celular_gestionado: celularGestionado || null, sede, asesor,
+    dni_cliente: dni, celular_gestionado: celularGestionado || null, sede, asesor: corregirAsesorSede(asesor),
     tipo_gestion: txt(row['TIPO DE GESTION']),
     resultado,
     motivo_contacto: txt(row['MOTIVOS "CONTACTO EN LA GESTION"']) || null,
