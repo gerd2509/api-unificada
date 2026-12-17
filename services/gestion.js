@@ -46,7 +46,7 @@ const MODS_SUPERVISOR = ['registro-supervisor', 'control-supervisor', 'gestion-s
 const ENTREGA_PROPIA = (ids) => filaPropia('SELECT sede FROM entregas WHERE id::text = ANY($1)', { porSede: true, ...(ids ? { ids } : {}) });
 const idsDelCuerpo = (req) => (Array.isArray(req.body?.ids) ? req.body.ids : []).map(x => parseInt(x, 10)).filter(Boolean);
 aplicarAlcance(app, [
-  { ruta: ['/health', '/recordatorios/mios', '/recordatorios/stream', '/push/clave-publica'], modulos: ['*'], libre: true },   // propios de la sesión
+  { ruta: ['/health', '/recordatorios/mios', '/recordatorios/stream', '/push/clave-publica', '/cronograma/marcas'], modulos: ['*'], libre: true },   // propios de la sesión
   { ruta: ['/recordatorios/:id/visto', '/push/suscribir', '/push/desuscribir', '/push/prueba', '/cronograma/marcas'], metodo: 'POST', modulos: ['*'] },
   { ruta: '/push/suscripciones', modulos: ['cierre-diario-realzza'], jefaturaRz: true,
     forma: (d, ctx) => (ctx.propio ? [] : d.filter(x => ctx.global || (x.tiendas || []).some(t => ctx.sedeOk(t, true)))) },
@@ -1248,6 +1248,25 @@ app.post('/cronograma/marcas', async (req, res) => {
   } catch (e) {
     if (e.code === '42P01') return res.json({ success: true, guardado: false });   // tabla aún no creada
     console.error('❌ POST /cronograma/marcas:', e.message); res.status(500).json({ success: false, message: 'No se pudo guardar.' });
+  }
+});
+
+// GET /cronograma/marcas?fecha=YYYY-MM-DD — las marcas PROPIAS del día (usuario del JWT, nunca
+// de la query) para que los checks se vean en cualquier equipo/celular, no solo en el
+// navegador donde se marcaron.
+app.get('/cronograma/marcas', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const usuario = String(req.usuario?.usuario || '').trim();
+  const fecha = String(req.query.fecha || '').slice(0, 10);
+  if (!usuario || !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return res.status(400).json({ success: false, message: 'Solicitud inválida.' });
+  try {
+    const { rows } = await pgPool.query(
+      `SELECT corte, item, hecho FROM cronograma_realzza_marcas WHERE fecha = $1 AND usuario = $2`, [fecha, usuario]);
+    res.json(rows);
+  } catch (e) {
+    if (e.code === '42P01') return res.json([]);
+    console.error('❌ GET /cronograma/marcas:', e.message); res.status(500).json({ success: false, message: 'Error interno del servidor.' });
   }
 });
 
