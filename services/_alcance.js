@@ -99,6 +99,19 @@ async function modulosDe(u) {
   return Array.isArray(bd) ? bd : (DEFECTO[rol]?.[perfil] || M_POR_ROL[rol] || []);
 }
 
+// Realzza "pura" (no compartida con Call): define a la jefatura Realzza con sede "todas".
+const SOLO_REALZZA = M_REALZZA.filter(m => !M_CALL.includes(m));
+/** Jefatura de Realzza: la misma regla con la que el navegador le muestra el Cronograma y la
+ *  Plantilla de Cierre (gerente/supervisor de una tienda Realzza, o general con módulos de Realzza). */
+function esJefaturaRealzza(u, modulos) {
+  const rol = String(u?.rol || '').trim().toLowerCase();
+  if (rol !== 'gerente' && rol !== 'supervisor') return false;
+  if (String(u?.canal || '').trim().toLowerCase() === 'realzza') return true;
+  const sedes = (Array.isArray(u?.sedes) && u.sedes.length ? u.sedes : [u?.sede]).map(normSede);
+  if (sedes.some(s => s.startsWith('realzza') || s === 'expansion')) return true;
+  return sedes.includes('todas') && (modulos || []).some(m => SOLO_REALZZA.includes(m));
+}
+
 const tiendaDe = (label) => {
   const s = normSede(label);
   return s.includes('piura') ? 'REALZZA PIURA' : s.includes('lima') ? 'REALZZA LIMA' : 'REALZZA';
@@ -127,6 +140,7 @@ function alcanceDe(req) {
     nombrePropio: String(u.vendedor || u.nombre || '').trim(),
     modulos: new Set(u.modulosEfectivos || []), global, claves: [...claves],
     asesoresSede: new Set(),
+    jefaturaRz: esJefaturaRealzza(u, u.modulosEfectivos),
   };
   ctx.tiendas = [...claves].filter(k => k.startsWith('realzza')).map(tiendaDe);
   ctx.tiene = (lista) => lista.includes('*') || lista.some(m => ctx.modulos.has(m));
@@ -210,6 +224,7 @@ const denegar = (req, res, motivo) => {
  *   tienda      parámetro de tienda Realzza: se fuerza a la propia.
  *   identidad   parámetro con el asesor: si no es él mismo, se reemplaza por el de la sesión.
  *   forma       transforma la respuesta cuando no es una lista simple: (datos, ctx, filtrar) => datos.
+ *   jefaturaRz  también pasa la jefatura Realzza aunque no tenga el módulo (Plantilla de Cierre).
  *   antes       paso previo: (req, ctx, base) — devolver false = 403.
  */
 function aplicarAlcance(app, reglas) {
@@ -224,7 +239,7 @@ function aplicarAlcance(app, reglas) {
     const ruta = req.path.toLowerCase().replace(/\/+$/, '') || '/';
     const r = lista.find(x => (x.metodo || 'GET') === metodo && x.re.test(ruta));
     if (!r) return (metodo !== 'GET' && req.reglaOk) ? next() : denegar(req, res, 'ruta no habilitada');
-    if (!ctx.tiene(r.modulos)) return denegar(req, res, 'sin el módulo');
+    if (!ctx.tiene(r.modulos) && !(r.jefaturaRz && ctx.jefaturaRz)) return denegar(req, res, 'sin el módulo');
     try {
       const limitado = !ctx.global && (!ctx.propio || r.porSede);
       if (r.soloGlobal && (limitado || ctx.propio)) return denegar(req, res, 'solo jefatura general');
@@ -301,6 +316,6 @@ const cuerpoDeSuEquipo = (campo, campoSede) => async (req, ctx) => {
 };
 
 module.exports = {
-  cuerpoDeSuEquipo, usarPool, modulosDe, limpiarAlcance, alcanceDe, aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede,
+  cuerpoDeSuEquipo, esJefaturaRealzza, usarPool, modulosDe, limpiarAlcance, alcanceDe, aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede,
   carteraBD, compradoresBD, anioMes, normSede, normNombre, normDni, forzar,
 };

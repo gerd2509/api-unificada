@@ -30,7 +30,7 @@ aplicarReglas(app, [
   { rutas: ['/call-sedes'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion-call-sedes'] },
   { rutas: ['/gestion-kommo'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion-kommo'] },
   { rutas: ['/control-supervisor'], nivel: 'jefatura', modulos: ['registro-supervisor', 'control-supervisor', 'gestion-supervisor'] },
-  { rutas: ['/cierre-diario'], nivel: 'jefatura', modulos: ['cierre-diario-realzza'] },
+  { rutas: ['/cierre-diario'], nivel: 'jefatura', modulos: ['cierre-diario-realzza'], jefaturaRz: true },
   { rutas: ['/eval-vendedor', '/eval-soporte'], nivel: 'jefatura', modulos: ['evaluacion-vendedor'] },
   { rutas: ['/bonos-manuales'], nivel: 'jefatura', modulos: ['pago-bonos'] },
   { rutas: ['/cartera-piso'], nivel: 'jefatura', modulos: ['avance-cartera', 'tendencia-cartera'] },
@@ -48,7 +48,7 @@ const idsDelCuerpo = (req) => (Array.isArray(req.body?.ids) ? req.body.ids : [])
 aplicarAlcance(app, [
   { ruta: ['/health', '/recordatorios/mios', '/recordatorios/stream', '/push/clave-publica'], modulos: ['*'], libre: true },   // propios de la sesión
   { ruta: ['/recordatorios/:id/visto', '/push/suscribir', '/push/desuscribir', '/push/prueba', '/cronograma/marcas'], metodo: 'POST', modulos: ['*'] },
-  { ruta: '/push/suscripciones', modulos: ['cierre-diario-realzza'],
+  { ruta: '/push/suscripciones', modulos: ['cierre-diario-realzza'], jefaturaRz: true,
     forma: (d, ctx) => (ctx.propio ? [] : d.filter(x => ctx.global || (x.tiendas || []).some(t => ctx.sedeOk(t, true)))) },
   { ruta: '/gestion', modulos: ['mi-panel', 'gestion-sede', 'control-gestion-sede', 'cierre-gestion-sedes', 'avance-cartera', 'tendencia-cartera'], asesor: 'asesor', sede: 'sede' },
   { ruta: '/evolucion', modulos: ['control-gestion-sede'], asesor: 'asesor', sede: 'sede',
@@ -59,7 +59,8 @@ aplicarAlcance(app, [
   { ruta: ['/gestion-kommo/embudo-mp', '/gestion-kommo/ventas-mp'], modulos: ['embudo-market-place'], tienda: 'tienda', libre: true },
   { ruta: '/gestion-kommo/lead-match', metodo: 'POST', modulos: ['maduracion-leads'] },
   { ruta: '/control-supervisor', modulos: MODS_SUPERVISOR, asesor: 'asesor', cap: true },
-  { ruta: ['/cierre-diario', '/cierre-diario/sugerido'], modulos: ['cierre-diario-realzza'], tienda: 'tienda', libre: true },
+  // La Plantilla de Cierre se abre desde el Cronograma, que ve toda la jefatura Realzza.
+  { ruta: ['/cierre-diario', '/cierre-diario/sugerido'], modulos: ['cierre-diario-realzza'], jefaturaRz: true, tienda: 'tienda', libre: true },
   { ruta: '/eval-soporte', modulos: ['evaluacion-vendedor'], asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
   { ruta: '/eval-vendedor', modulos: ['evaluacion-vendedor'], asesor: 'vendedor', cap: true,
     forma: (d, ctx, filtrar) => {
@@ -79,7 +80,7 @@ aplicarAlcance(app, [
   { ruta: '/entregas', metodo: 'POST', modulos: ['logistica-registrar', 'logistica-entregas'], antes: registroPropio() },
   { ruta: '/control-supervisor', metodo: 'POST', modulos: MODS_SUPERVISOR, antes: registroPropio() },
   // Ediciones: solo filas de su sede.
-  { ruta: '/cierre-diario', metodo: 'POST', modulos: ['cierre-diario-realzza'], antes: cuerpoDeSuSede('tienda', true) },
+  { ruta: '/cierre-diario', metodo: 'POST', modulos: ['cierre-diario-realzza'], jefaturaRz: true, antes: cuerpoDeSuSede('tienda', true) },
   { ruta: ['/eval-vendedor', '/eval-soporte'], metodo: 'POST', modulos: ['evaluacion-vendedor'], antes: cuerpoDeSuEquipo('vendedor', 'tienda') },
   { ruta: '/eval-soporte/:id', metodo: 'DELETE', modulos: ['evaluacion-vendedor'],
     antes: filaPropia('SELECT tienda AS sede, vendedor AS asesor FROM eval_soporte WHERE id::text = ANY($1)', { rz: true, cap: true }) },

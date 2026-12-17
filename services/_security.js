@@ -9,7 +9,7 @@ const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const jwt = require('jsonwebtoken');
 const { Pool } = require('pg');
-const { usarPool, modulosDe, limpiarAlcance } = require('./_alcance');
+const { usarPool, modulosDe, limpiarAlcance, esJefaturaRealzza } = require('./_alcance');
 
 // Firma los tokens de sesión (JWT) y los de servicio (llamadas internas entre
 // microservicios). OBLIGATORIO en producción — sin esto el servidor no arranca,
@@ -203,15 +203,16 @@ const ESCRITURA = ['POST', 'PUT', 'PATCH', 'DELETE'];
  *   nivel 'jefatura' → admin / gerente / supervisor / jefe de almacén (y con el módulo, si hay `modulos`).
  *  `roles`: otros roles que también pasan (p. ej. chofer).
  *  `modulos`: hay que tener asignado alguno de esos módulos en Seguridad.
+ *  `jefaturaRz`: la jefatura Realzza también pasa sin el módulo (Plantilla de Cierre).
  *  `metodos`: por defecto solo los que escriben (POST/PUT/PATCH/DELETE). */
 function aplicarReglas(app, reglas) {
-  for (const { rutas, nivel, metodos = ESCRITURA, modulos = [], roles = [] } of reglas) {
+  for (const { rutas, nivel, metodos = ESCRITURA, modulos = [], roles = [], jefaturaRz = false } of reglas) {
     app.use(rutas, (req, res, next) => {
       if (!metodos.includes(req.method) || esAdmin(req)) return next();
       // Con `modulos`, ser de jefatura no basta: hay que tener alguno de esos módulos.
       const suyos = req.usuario?.modulosEfectivos || [];
       const pasa = modulos.length
-        ? roles.includes(rolDe(req)) || modulos.some(m => suyos.includes(m))
+        ? roles.includes(rolDe(req)) || modulos.some(m => suyos.includes(m)) || (jefaturaRz && esJefaturaRealzza(req.usuario, suyos))
         : nivel === 'jefatura' && ROLES_JEFATURA.includes(rolDe(req));
       if (pasa) { req.reglaOk = true; return next(); }
       console.warn(`🚫 Acceso denegado: ${req.usuario?.usuario || '?'} (${rolDe(req) || 'sin rol'}) ${req.method} ${req.baseUrl}${req.path}`);
