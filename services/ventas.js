@@ -3097,11 +3097,17 @@ app.get('/margen-ventas', async (req, res) => {
       const keys = String(req.query.sedekeys).split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
       if (keys.length) { params.push(keys); cond.push(`regexp_replace(regexp_replace(lower(translate(sede,'ñÑ','nn')),'[^a-z0-9]','','g'),'^sederelenor','') = ANY($${params.length})`); }
     }
+    // ?realzza=1 → solo lo que usa Ventas Realzza (sede Realzza o CV de ventas_realzza) y solo
+    // las columnas que lee el módulo: el año completo de todas las sedes pesaba ~13 MB y
+    // tardaba 14 s+ en frío, dejando el módulo en 0 mientras cargaba.
+    const soloRz = String(req.query.realzza || '') === '1';
+    if (soloRz) cond.push(`(sede ILIKE '%realzza%' OR codigo_cv IN (SELECT codigo_cv FROM ventas_realzza))`);
+    const cols = soloRz ? 'codigo_cv, linea_real, valor_venta, margen_total, cliente, sede, fecha' : '*';
     const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
-    const key = `margen-ventas|${req.query.anio || ''}|${req.query.mes || ''}|${req.query.sede || ''}|${req.query.sedekeys || ''}`;
+    const key = `margen-ventas|${soloRz ? 'rz' : ''}|${req.query.anio || ''}|${req.query.mes || ''}|${req.query.sede || ''}|${req.query.sedekeys || ''}`;
     const rows = await cached(key, req.query.fresh, async () =>
       (await pgPool.query(
-        `SELECT * FROM margen_ventas ${where} ORDER BY fecha DESC NULLS LAST, codigo_cv DESC`, params
+        `SELECT ${cols} FROM margen_ventas ${where} ORDER BY fecha DESC NULLS LAST, codigo_cv DESC`, params
       )).rows);
     res.json(rows);
   } catch (error) {
