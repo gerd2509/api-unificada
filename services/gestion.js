@@ -429,6 +429,12 @@ app.get('/gestion', async (req, res) => {
     if (desde) { params.push(desde); cond.push(`${FECHA}::date >= $${params.length}`); }
     if (hasta) { params.push(hasta); cond.push(`${FECHA}::date <= $${params.length}`); }
     if (req.query.sede)  { params.push(`%${String(req.query.sede)}%`); cond.push(`sede ILIKE $${params.length}`); }
+    // ?sedekeys=lambayeque,ferrenafe → claves normalizadas igual que sedeConfig.normalizar()
+    // del frontend (minúsculas, sin tildes/ñ, solo a-z0-9). Evita bajar todas las sedes.
+    if (req.query.sedekeys) {
+      const keys = String(req.query.sedekeys).split(',').map(s => s.trim().toLowerCase()).filter(Boolean).slice(0, 30);
+      if (keys.length) { params.push(keys); cond.push(`regexp_replace(translate(lower(sede), 'áéíóúüñ', 'aeiouun'), '[^a-z0-9]', '', 'g') = ANY($${params.length})`); }
+    }
     const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
     const { rows } = await pgPool.query(
       `SELECT id, ${FECHA} AS fecha, to_char(${FECHA}, 'DD/MM/YYYY HH24:MI:SS') AS marca,
@@ -984,13 +990,28 @@ app.post('/gestion-kommo', async (req, res) => {
 // ⚠️ Sin ningún filtro (ni siquiera lead-mes/año), esta tabla ya pesa >14MB y crece a
 // diario: se acota por defecto a los últimos 90 días para evitar el mismo riesgo de heap
 // OOM que /gestion-call y /gestion-realzza (getSheetKOMMO() la llama sin filtro alguno).
+// ?ctrlDesde=&ctrlHasta= (Control Supervisor): solo las gestiones de los DNI que el supervisor
+// controló en ese rango (todo su historial, para hallar la última gestión anterior al control).
+// Antes se bajaban 90 días completos de Realzza + KOMMO (~43 MB).
+function condDeControles(q, params, cond) {
+  const ok = v => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
+  if (!ok(q.ctrlDesde) || !ok(q.ctrlHasta)) return false;
+  params.push(`${q.ctrlDesde} 00:00:00`); const a = params.length;
+  params.push(`${q.ctrlHasta} 23:59:59`); const b = params.length;
+  cond.push(`regexp_replace(dni_cliente, '\\D', '', 'g') IN (
+    SELECT regexp_replace(dni_cliente, '\\D', '', 'g') FROM control_supervisor
+    WHERE marca_temporal >= $${a} AND marca_temporal <= $${b} AND COALESCE(dni_cliente, '') <> '')`);
+  return true;
+}
+
 app.get('/gestion-kommo', async (req, res) => {
   if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
   try {
     await ensureGestionKommoSchema();
     let desde = req.query.desde ? String(req.query.desde) : '';
     let hasta = req.query.hasta ? String(req.query.hasta) : '';
-    if (!desde && !hasta && !req.query.canal && !req.query.asesor && !req.query.sede && !(req.query.leadMes && req.query.leadAnio)) {
+    const deControles = !!(req.query.ctrlDesde && req.query.ctrlHasta);
+    if (!deControles && !desde && !hasta && !req.query.canal && !req.query.asesor && !req.query.sede && !(req.query.leadMes && req.query.leadAnio)) {
       const d = new Date(); d.setDate(d.getDate() - 90);
       desde = d.toISOString().slice(0, 10);
     }
@@ -1015,6 +1036,7 @@ app.get('/gestion-kommo', async (req, res) => {
       params.push(parseInt(req.query.leadAnio, 10)); const pa = params.length;
       cond.push(`(fecha_lead_asignado ~ '^\\d{1,2}/\\d{1,2}/\\d{4}' AND split_part(fecha_lead_asignado,'/',2)::int = $${pm} AND split_part(fecha_lead_asignado,'/',3)::int = $${pa})`);
     }
+    if (deControles) condDeControles(req.query, params, cond);
     const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
     const { rows } = await pgPool.query(
       `SELECT * FROM gestion_kommo ${where} ORDER BY marca_temporal DESC NULLS LAST`, params);
