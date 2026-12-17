@@ -3129,8 +3129,14 @@ app.get('/margen-ventas', async (req, res) => {
 // (desplegable con búsqueda). Cachea la lista completa 1h en memoria y filtra en RAM;
 // devuelve hasta 50 coincidencias. ~38k productos → cargar todo en el front es inviable.
 let _productosCache = null, _productosTs = 0;
+let _productosCargando = null;   // una sola carga a la vez (varias búsquedas en frío)
 async function listaProductos() {
   if (_productosCache && Date.now() - _productosTs < 3600000) return _productosCache;
+  if (_productosCargando) return _productosCargando;
+  _productosCargando = cargarListaProductos().finally(() => { _productosCargando = null; });
+  return _productosCargando;
+}
+async function cargarListaProductos() {
   const { rows } = await pgPool.query(
     `SELECT DISTINCT productos FROM ventas WHERE productos IS NOT NULL AND TRIM(productos) <> '' ORDER BY productos`);
   _productosCache = rows.map(r => r.productos);
@@ -3140,8 +3146,20 @@ async function listaProductos() {
 app.get('/productos', async (req, res) => {
   if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
   try {
-    const all = await listaProductos();
     const q = String(req.query.q || '').trim().toLowerCase();
+    // Lista en memoria fría (tras un despliegue o cada hora): en vez de hacer esperar al
+    // usuario a que baje la lista completa (~16 s), se responde ESTA búsqueda en SQL (50
+    // filas) y la lista completa se calienta en segundo plano para las siguientes.
+    const fria = !(_productosCache && Date.now() - _productosTs < 3600000);
+    if (fria) {
+      listaProductos().catch(e => console.error('⚠️ productos (calentando):', e.message));
+      const like = `%${q.replace(/[%_\\]/g, m => '\\' + m)}%`;
+      const { rows } = await pgPool.query(
+        `SELECT DISTINCT productos FROM ventas WHERE productos IS NOT NULL AND TRIM(productos) <> ''
+           AND productos ILIKE $1 ORDER BY productos LIMIT 50`, [like]);
+      return res.json(rows.map(r => r.productos));
+    }
+    const all = await listaProductos();
     const out = (q ? all.filter(p => p.toLowerCase().includes(q)) : all).slice(0, 50);
     res.json(out);
   } catch (e) { console.error('❌ GET /productos:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
