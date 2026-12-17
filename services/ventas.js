@@ -461,10 +461,17 @@ app.get('/ventas', async (req, res) => {
     // Filtro por vendedor (exacto, sin distinguir mayúsculas) → usado por "Mi Panel".
     if (req.query.vendedor) { params.push(String(req.query.vendedor).trim()); cond.push(`UPPER(TRIM(vendedor)) = UPPER($${params.length})`); }
     const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
-    const key = `ventas|${anio}|${mes}|${req.query.sede || ''}|${req.query.sedekeys || ''}|${req.query.vendedor || ''}`;
+    // ?campos=lite → solo las columnas que usa Ventas Sedes (el año completo con SELECT *
+    // pesaba ~18 MB y tardaba 40 s+ en frío).
+    const lite = String(req.query.campos || '') === 'lite';
+    const cols = lite
+      ? `codigo_cv, sede, vendedor, entidad, estado_venta, estado_tipo_producto, tipo_credito, productos, cliente_venta,
+         doc_identidad, monto_consolidado, cuota_inicial, cuotas, anio_cv, mes_cv, dia_cv, anio_af, mes_af, dia_af, atrib_fuente_sede`
+      : '*';
+    const key = `ventas|${lite ? 'lite' : ''}|${anio}|${mes}|${req.query.sede || ''}|${req.query.sedekeys || ''}|${req.query.vendedor || ''}`;
     const rows = await cached(key, req.query.fresh, async () =>
       (await pgPool.query(
-        `SELECT * FROM ventas ${where} ORDER BY fecha_cv DESC NULLS LAST, codigo_cv DESC`, params
+        `SELECT ${cols} FROM ventas ${where} ORDER BY fecha_cv DESC NULLS LAST, codigo_cv DESC`, params
       )).rows);
     res.json(rows);
   } catch (error) {
@@ -1760,7 +1767,7 @@ app.get('/ventas-realzza/modulo', async (req, res) => {
     // anterior → no cuenta (la original ya contó). Ver REFACT_CTE. Montos sin cambios.
     const rows = await cached(`realzza/modulo|v5|${anio}`, req.query.fresh, async () => (await pgPool.query(`
       WITH ${MAPA_SQL_CALL_ACTIVO},${NC_ORIG_CTE('$2')},
-      per AS (
+      per AS MATERIALIZED (
         SELECT codigo_cv, fecha_cv, regexp_replace(COALESCE(doc_identidad,''), '\\D', '', 'g') AS dni,
                (UPPER(COALESCE(estado_tipo_producto,'')) LIKE '%MOTO%') AS es_moto
         FROM ventas WHERE sede ILIKE '%REALZZA%' AND (anio_cv = $2 OR anio_af = $2)
@@ -1839,7 +1846,7 @@ app.get('/ventas-realzza/motos-vendedor', async (req, res) => {
     const aIni = ini.getFullYear(), mIni = ini.getMonth() + 1;
     const data = await cached(`ventas-realzza-motos-vendedor|v1|${anio}|${mes}`, req.query.fresh, async () => {
       const { rows } = await pgPool.query(`
-        WITH per AS (
+        WITH per AS MATERIALIZED (
           SELECT v.codigo_cv, v.fecha_cv, v.anio_cv, v.mes_cv, v.estado_venta, v.anio_af, v.mes_af,
                  UPPER(TRIM(COALESCE(v.vendedor,''))) AS vendedor,
                  regexp_replace(COALESCE(v.doc_identidad,''), '\\D', '', 'g') AS dni,
@@ -1878,7 +1885,7 @@ app.get('/ventas-realzza/ventas-cliente', async (req, res) => {
   }
   try {
     const { rows } = await pgPool.query(`
-      WITH per AS (
+      WITH per AS MATERIALIZED (
         SELECT v.codigo_cv, v.fecha_cv, v.anio_cv, v.mes_cv, v.estado_venta, v.anio_af, v.mes_af,
                v.vendedor, v.sede, v.productos, v.monto_consolidado, v.cliente_venta,
                regexp_replace(COALESCE(v.doc_identidad,''), '\\D', '', 'g') AS dni,
@@ -3103,9 +3110,10 @@ app.get('/margen-ventas', async (req, res) => {
     // tardaba 14 s+ en frío, dejando el módulo en 0 mientras cargaba.
     const soloRz = String(req.query.realzza || '') === '1';
     if (soloRz) cond.push(`(sede ILIKE '%realzza%' OR codigo_cv IN (SELECT codigo_cv FROM ventas_realzza))`);
-    const cols = soloRz ? 'codigo_cv, linea_real, valor_venta, margen_total, cliente, sede, fecha' : '*';
+    const lite = soloRz || String(req.query.lite || '') === '1';   // ?lite=1: mismas columnas, todas las sedes
+    const cols = lite ? 'codigo_cv, linea_real, valor_venta, margen_total, cliente, sede, fecha' : '*';
     const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
-    const key = `margen-ventas|${soloRz ? 'rz' : ''}|${req.query.anio || ''}|${req.query.mes || ''}|${req.query.sede || ''}|${req.query.sedekeys || ''}`;
+    const key = `margen-ventas|${soloRz ? 'rz' : lite ? 'lite' : ''}|${req.query.anio || ''}|${req.query.mes || ''}|${req.query.sede || ''}|${req.query.sedekeys || ''}`;
     const rows = await cached(key, req.query.fresh, async () =>
       (await pgPool.query(
         `SELECT ${cols} FROM margen_ventas ${where} ORDER BY fecha DESC NULLS LAST, codigo_cv DESC`, params
@@ -3168,7 +3176,7 @@ app.get('/avance-sedes', async (req, res) => {
       -- netea a 0). # operaciones = ventas del periodo SIN las anuladas (NC/incaut./...). Antes se excluía del mes
       -- de venta toda venta hoy anulada Y además se restaba en su mes de afectación →
       -- doble descuento en los meses pasados.
-      per AS (
+      per AS MATERIALIZED (
         SELECT * FROM ent WHERE monto_consolidado > 0 AND anio_cv = $1 AND ($2 = 0 OR mes_cv = $2)
       ),${REFACT_CTE},
       ven AS (
@@ -3270,9 +3278,11 @@ function ANULADA_SQL(col = 'estado_venta') {
 function ANULADA_MISMO_MES_SQL(p = '') {
   return `(${ANULADA_SQL(p + 'estado_venta')} AND ${p}anio_af = ${p}anio_cv AND ${p}mes_af = ${p}mes_cv)`;
 }
+// MATERIALIZED en nc_orig/per: sin él, Postgres inlinea el CTE y por CADA NC re-escanea
+// ventas (19 s en /ventas-realzza/modulo); materializado hace un hash join por DNI (0,25 s).
 // Refacturación de una NC de un mes anterior. `x` = alias con codigo_cv, fecha_cv, dni, es_moto.
 const NC_ORIG_CTE = (anioParam) => `
-      nc_orig AS (
+      nc_orig AS MATERIALIZED (
         SELECT codigo_cv, fecha_cv, COALESCE(fecha_af, fecha_cv) AS fecha_nc,
                regexp_replace(COALESCE(doc_identidad,''), '\\D', '', 'g') AS dni,
                (UPPER(COALESCE(estado_tipo_producto,'')) LIKE '%MOTO%') AS es_moto
@@ -3316,7 +3326,7 @@ app.get('/reporte-global', async (req, res) => {
         FROM ventas
         WHERE monto_consolidado > 0 AND COALESCE(sede,'') <> ''
       ),
-      per AS (
+      per AS MATERIALIZED (
         SELECT * FROM ent WHERE anio_cv = $1 AND ($2 = 0 OR mes_cv = $2) AND ($3 = 0 OR dia_cv <= $3)
       ),${REFACT_CTE},
       bruto AS (
@@ -3421,7 +3431,7 @@ app.get('/reporte-global-detalle', async (req, res) => {
       WITH base AS (
         SELECT * FROM ventas WHERE ${cond.join(' AND ')}
       ),
-      per AS (
+      per AS MATERIALIZED (
         SELECT codigo_cv, fecha_cv, regexp_replace(COALESCE(doc_identidad,''), '\\D', '', 'g') AS dni,
                (UPPER(COALESCE(estado_tipo_producto,'')) LIKE '%MOTO%') AS es_moto
         FROM base
@@ -3488,7 +3498,7 @@ app.get('/reporte-global-motos', async (req, res) => {
         FROM ventas
         WHERE UPPER(COALESCE(estado_tipo_producto,'')) LIKE '%MOTO%' AND monto_consolidado > 0
       ),
-      per AS (
+      per AS MATERIALIZED (
         SELECT * FROM ent WHERE anio_cv = $1 AND ($2 = 0 OR mes_cv = $2) AND ($3 = 0 OR dia_cv <= $3)
       ),${REFACT_CTE},
       bruto AS (
