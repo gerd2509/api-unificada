@@ -47,6 +47,7 @@ const ENTREGA_PROPIA = (ids) => filaPropia('SELECT sede FROM entregas WHERE id::
 const idsDelCuerpo = (req) => (Array.isArray(req.body?.ids) ? req.body.ids : []).map(x => parseInt(x, 10)).filter(Boolean);
 aplicarAlcance(app, [
   { ruta: ['/health', '/recordatorios/mios', '/recordatorios/stream', '/push/clave-publica', '/cronograma/marcas'], modulos: ['*'], libre: true },   // propios de la sesión
+  { ruta: '/mis-agendamientos', modulos: ['mi-panel'], libre: true },   // solo los del asesor de la sesión
   { ruta: ['/recordatorios/:id/visto', '/push/suscribir', '/push/desuscribir', '/push/prueba', '/cronograma/marcas'], metodo: 'POST', modulos: ['*'] },
   { ruta: '/push/suscripciones', modulos: ['cierre-diario-realzza'], jefaturaRz: true,
     forma: (d, ctx) => (ctx.propio ? [] : d.filter(x => ctx.global || (x.tiendas || []).some(t => ctx.sedeOk(t, true)))) },
@@ -1928,6 +1929,126 @@ app.post('/recordatorios/:id/visto', async (req, res) => {
       'UPDATE pulso_recordatorios SET visto_en = now() WHERE id = $1 AND asesor = $2 AND visto_en IS NULL', [id, vendedor]);
     res.json({ success: true, actualizado: rowCount > 0 });
   } catch (e) { console.error('❌ POST /recordatorios/:id/visto:', e.message); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+// GET /mis-agendamientos → agendamientos PENDIENTES del asesor logueado (Mi Panel):
+// de hoy, atrasados y próximos, de Gestión + KOMMO + Market Place de los últimos 120 días.
+// Sale de la lista solo al registrar una gestión posterior del mismo cliente (DNI o celular,
+// de cualquier asesor) o si ya compró. Mismo criterio que Cierre de Gestión → "Atención de
+// agendamientos": una gestión del mismo día a menos de 60 min es la misma llamada (p. ej. el
+// registro de otro teléfono), salvo que ya haya llegado la hora pactada.
+// El asesor sale de la sesión; solo el administrador puede pedir otro con ?asesor=.
+const MA_AGENDAR = 'CONSULTARÁ - AGENDAR PARA RESPUESTA (INTERNO)';
+const MA_DIAS = 120;
+const maDni = (v) => { const d = String(v ?? '').replace(/\D/g, ''); return /[1-9]/.test(d) && d.length >= 6 ? d : ''; };
+const maCel = (v) => { const d = String(v ?? '').replace(/\D/g, ''); return d.length >= 9 && /[1-9]/.test(d) ? d.slice(-9) : ''; };
+const maFecha = (v) => {
+  const m = String(v ?? '').trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  return m ? `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}` : '';
+};
+const maHora = (v) => {
+  const m = String(v ?? '').trim().toLowerCase().match(/^(\d{1,2}):(\d{2})/);
+  if (!m) return '';
+  let h = +m[1];
+  if (/p\.?\s*m/.test(String(v).toLowerCase()) && h < 12) h += 12;
+  if (/a\.?\s*m/.test(String(v).toLowerCase()) && h === 12) h = 0;
+  if (h < 8) h += 12;   // "03:30" sin a. m./p. m. = 3:30 de la tarde (nadie agenda de madrugada)
+  return h < 24 ? `${String(h).padStart(2, '0')}:${m[2]}` : '';
+};
+app.get('/mis-agendamientos', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const admin = String(req.usuario?.rol || '').trim().toLowerCase() === 'admin';
+  const asesor = admin && req.query.asesor ? String(req.query.asesor).toUpperCase().trim() : vendedorDeSesion(req);
+  const ahora = ahoraLima().ts, hoy = ahora.slice(0, 10);
+  if (!asesor) return res.json({ hoy, rows: [] });
+  try {
+    await ensureGestionKommoSchema();
+    const TS = `to_char(marca_temporal, 'YYYY-MM-DD HH24:MI:SS') AS ts`;
+    const desde = new Date(Date.parse(`${hoy}T00:00:00Z`) - MA_DIAS * 86400000).toISOString().slice(0, 10);
+    const ag = (await pgPool.query(`
+      SELECT 'REALZZA' AS ambito, 'GESTIÓN' AS fuente, id, ${TS}, dni_cliente, celular_gestionado, NULL AS nombre_cliente,
+             producto_interes, motivo_agendamiento, fecha_interes_agendamiento AS fecha, hora_interes_agendamiento AS hora,
+             comentario_agendamiento AS comentario, jsonb_build_object('tipo_base', tipo_base) AS previo
+        FROM gestion_realzza
+       WHERE UPPER(TRIM(asesor_realzza)) = $1 AND UPPER(TRIM(motivo_interes)) = $2 AND marca_temporal >= $3::date
+      UNION ALL
+      SELECT 'CALL', 'GESTIÓN', id, ${TS}, dni_cliente, celular_gestionado, NULL,
+             producto_interes, motivo_agendamiento, fecha_interes_agendamiento, hora_interes_agendamiento, comentario_agendamiento,
+             jsonb_build_object('sede', sede, 'kommo', kommo, 'tipo_cliente', tipo_cliente)
+        FROM gestion_call
+       WHERE UPPER(TRIM(asesor_contact)) = $1 AND UPPER(TRIM(motivo_interes)) = $2 AND marca_temporal >= $3::date
+      UNION ALL
+      SELECT CASE WHEN UPPER(canal) = 'REALZZA' THEN 'REALZZA' ELSE 'CALL' END,
+             CASE WHEN UPPER(TRIM(market_place)) IN ('SI', 'SÍ') THEN 'MARKET PLACE' ELSE 'KOMMO' END, id, ${TS},
+             dni_cliente, celular_gestionado, nombre_cliente, producto_interes, motivo_agendamiento,
+             fecha_interes_agend, hora_interes_agend, comentario_agend,
+             jsonb_build_object('sede', sede, 'tipo_cliente', tipo_cliente, 'market_place', market_place,
+               'mk_presupuesto', mk_presupuesto, 'fecha_lead_asignado', fecha_lead_asignado)
+        FROM gestion_kommo
+       WHERE UPPER(TRIM(asesor)) = $1 AND UPPER(TRIM(motivo_interes)) = $2 AND marca_temporal >= $3::date
+      ORDER BY ts DESC`, [asesor, MA_AGENDAR, desde])).rows;
+
+    // Un cliente = un pendiente: vale su agendamiento más reciente.
+    const vistos = new Set(), lista = [];
+    for (const r of ag) {
+      const dni = maDni(r.dni_cliente), cel = maCel(r.celular_gestionado);
+      const claves = [dni && `d${dni}`, cel && `c${cel}`].filter(Boolean);
+      if (!claves.length || !claves.some(k => vistos.has(k))) lista.push({ ...r, dni, cel });
+      claves.forEach(k => vistos.add(k));
+    }
+    if (!lista.length) return res.json({ hoy, rows: [] });
+
+    const dnis = [...new Set(lista.map(r => r.dni).filter(Boolean))], cels = [...new Set(lista.map(r => r.cel).filter(Boolean))];
+    const primero = lista.reduce((m, r) => (r.ts < m ? r.ts : m), lista[0].ts);
+    const DEL_CLIENTE = `marca_temporal > $1::timestamp AND (regexp_replace(dni_cliente, '\\D', '', 'g') = ANY($2)
+         OR RIGHT(regexp_replace(celular_gestionado, '\\D', '', 'g'), 9) = ANY($3))`;
+    const [gestiones, nombres, ventas] = await Promise.all([
+      pgPool.query(`
+        SELECT 'REALZZA' AS ambito, ${TS}, UPPER(TRIM(asesor_realzza)) AS asesor, dni_cliente, celular_gestionado FROM gestion_realzza WHERE ${DEL_CLIENTE}
+        UNION ALL SELECT 'CALL', ${TS}, UPPER(TRIM(asesor_contact)), dni_cliente, celular_gestionado FROM gestion_call WHERE ${DEL_CLIENTE}
+        UNION ALL SELECT '', ${TS}, UPPER(TRIM(asesor)), dni_cliente, celular_gestionado FROM gestion_kommo WHERE ${DEL_CLIENTE}`, [primero, dnis, cels]),
+      pgPool.query(`
+        SELECT regexp_replace(dni_cliente, '\\D', '', 'g') AS dni, MAX(TRIM(nombre_cliente)) AS nombre FROM gestion_kommo
+         WHERE regexp_replace(dni_cliente, '\\D', '', 'g') = ANY($1) AND COALESCE(TRIM(nombre_cliente), '') <> '' GROUP BY 1`, [dnis]),
+      pgPool.query(`
+        SELECT regexp_replace(doc_identidad, '\\D', '', 'g') AS dni, MAX(TRIM(cliente_venta)) AS nombre,
+               to_char(MAX(fecha_cv) FILTER (WHERE COALESCE(monto_consolidado, 0) > 0 AND UPPER(COALESCE(estado_venta, '')) NOT LIKE '%NOTA DE%'
+                 AND UPPER(COALESCE(estado_venta, '')) NOT LIKE '%INCAUTA%'), 'YYYY-MM-DD') AS ultima
+          FROM ventas WHERE regexp_replace(doc_identidad, '\\D', '', 'g') = ANY($1) GROUP BY 1`, [dnis]),
+    ]);
+    const porCliente = new Map();
+    for (const g of gestiones.rows) {
+      for (const k of [maDni(g.dni_cliente) && `d${maDni(g.dni_cliente)}`, maCel(g.celular_gestionado) && `c${maCel(g.celular_gestionado)}`]) {
+        if (k) (porCliente.get(k) || porCliente.set(k, []).get(k)).push(g);
+      }
+    }
+    const nombreDe = new Map([...ventas.rows, ...nombres.rows].filter(x => x.nombre).map(x => [x.dni, x.nombre]));
+    const compra = new Map(ventas.rows.map(v => [v.dni, v.ultima]));
+    const ms = (t) => Date.parse(`${t.replace(' ', 'T')}Z`);
+
+    const rows = lista.filter(r => {
+      if (r.dni && (compra.get(r.dni) || '') >= r.ts.slice(0, 10)) return false;   // ya compró
+      const pactado = `${maFecha(r.fecha) || r.ts.slice(0, 10)} ${maHora(r.hora) || '23:59'}:00`;
+      return ![...(porCliente.get(`d${r.dni}`) || []), ...(porCliente.get(`c${r.cel}`) || [])].some(g =>
+        g.ts > r.ts && (!g.ambito || g.ambito === r.ambito || g.asesor === asesor) &&
+        (g.ts.slice(0, 10) !== r.ts.slice(0, 10) || ms(g.ts) - ms(r.ts) >= 3600000 || g.ts >= pactado));
+    }).map(r => {
+      const fecha = maFecha(r.fecha) || r.ts.slice(0, 10);
+      return {
+        id: `${r.ambito}-${r.fuente}-${r.id}`, fuente: r.fuente, dni: r.dni, celular: r.cel,
+        cliente: (r.nombre_cliente || '').trim() || nombreDe.get(r.dni) || '', producto: r.producto_interes || '',
+        motivo: r.motivo_agendamiento || '', comentario: (r.comentario || '').trim(),
+        fecha, hora: maHora(r.hora), sinFecha: !maFecha(r.fecha), agendado: r.ts.slice(0, 16),
+        dias: Math.round((Date.parse(hoy) - Date.parse(fecha)) / 86400000),   // >0 atrasado · 0 hoy · <0 próximo
+        previo: r.previo,
+      };
+    });
+    res.json({ hoy, rows });
+  } catch (e) {
+    console.error('❌ GET /mis-agendamientos:', e);
+    res.status(500).json({ success: false, message: 'No se pudieron obtener tus agendamientos.' });
+  }
 });
 
 // ── Recordatorios EN VIVO (Server-Sent Events) ──────────────────────────────
