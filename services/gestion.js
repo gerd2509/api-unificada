@@ -63,6 +63,7 @@ aplicarAlcance(app, [
   // La Plantilla de Cierre se abre desde el Cronograma, que ve toda la jefatura Realzza.
   { ruta: ['/cierre-diario', '/cierre-diario/sugerido'], modulos: ['cierre-diario-realzza'], jefaturaRz: true, tienda: 'tienda', libre: true },
   { ruta: '/eval-soporte', modulos: ['evaluacion-vendedor'], asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
+  { ruta: '/ruge/evaluaciones', modulos: ['evaluacion-vendedor'], asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
   { ruta: '/eval-vendedor', modulos: ['evaluacion-vendedor'], asesor: 'vendedor', cap: true,
     forma: (d, ctx, filtrar) => {
       const suyos = (o) => Object.fromEntries(Object.entries(o || {}).filter(([v]) => filtrar([{ vendedor: v }]).length));
@@ -82,7 +83,7 @@ aplicarAlcance(app, [
   { ruta: '/control-supervisor', metodo: 'POST', modulos: MODS_SUPERVISOR, antes: registroPropio() },
   // Ediciones: solo filas de su sede.
   { ruta: '/cierre-diario', metodo: 'POST', modulos: ['cierre-diario-realzza'], jefaturaRz: true, antes: cuerpoDeSuSede('tienda', true) },
-  { ruta: ['/eval-vendedor', '/eval-soporte'], metodo: 'POST', modulos: ['evaluacion-vendedor'], antes: cuerpoDeSuEquipo('vendedor', 'tienda') },
+  { ruta: ['/eval-vendedor', '/eval-soporte', '/ruge/evaluaciones'], metodo: 'POST', modulos: ['evaluacion-vendedor'], antes: cuerpoDeSuEquipo('vendedor', 'tienda') },
   { ruta: '/eval-soporte/:id', metodo: 'DELETE', modulos: ['evaluacion-vendedor'],
     antes: filaPropia('SELECT tienda AS sede, vendedor AS asesor FROM eval_soporte WHERE id::text = ANY($1)', { rz: true, cap: true }) },
   { ruta: '/cartera-piso/:anio/:mes', metodo: 'PUT', modulos: ['tendencia-cartera', 'avance-cartera'], soloGlobal: true },
@@ -2553,6 +2554,72 @@ app.post('/eval-vendedor', async (req, res) => {
       RETURNING *`, params);
     res.json({ success: true, evaluacion: rows[0] });
   } catch (e) { console.error('❌ POST /eval-vendedor', e); res.status(500).json({ success: false, message: 'No se pudo guardar la evaluación.' }); }
+});
+
+// ── Ruge Realzza: nota semanal del jefe (5 variables, 1 a 5) ──────────────────────
+// La categoría del mes usa el PROMEDIO de las notas semanales; sin todas las semanas
+// evaluadas queda "Pendiente". La semana se identifica por su lunes. Lo lee Pulso
+// comercial (función pulso_ruge en Supabase). Comentario obligatorio en notas 1, 2 y 5.
+const RUGE_VARS = ['conocimiento', 'financiamiento', 'cierre', 'objeciones', 'embudo'];
+const lunesIso = (iso) => {
+  const d = new Date(`${String(iso).slice(0, 10)}T12:00:00Z`);
+  if (isNaN(d)) return null;
+  d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
+  return d.toISOString().slice(0, 10);
+};
+const hoyLimaIso = () => new Date(Date.now() - 5 * 3600e3).toISOString().slice(0, 10);
+
+// GET /ruge/evaluaciones?desde=&hasta=&vendedor=  (por lunes de la semana)
+app.get('/ruge/evaluaciones', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  if (evEsVendedor(req)) return res.status(403).json({ success: false, message: 'Sin permiso.' });
+  try {
+    const cond = []; const params = [];
+    if (req.query.vendedor) { params.push(evNombre(req.query.vendedor)); cond.push(`UPPER(TRIM(vendedor)) = $${params.length}`); }
+    if (req.query.desde) { params.push(lunesIso(req.query.desde)); cond.push(`semana >= $${params.length}`); }
+    if (req.query.hasta) { params.push(String(req.query.hasta).slice(0, 10)); cond.push(`semana <= $${params.length}`); }
+    const where = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
+    const { rows } = await pgPool.query(`
+      SELECT id, vendedor, to_char(semana,'YYYY-MM-DD') AS semana, tienda, ${RUGE_VARS.join(', ')}, comentarios,
+             evaluador, actualizado_en,
+             round((${RUGE_VARS.join(' + ')}) / 5.0, 2)::float AS nota
+      FROM ruge_evaluaciones ${where} ORDER BY semana, vendedor LIMIT 3000`, params);
+    res.json(rows);
+  } catch (e) { console.error('❌ GET /ruge/evaluaciones', e); res.status(500).json({ success: false, message: 'No se pudieron obtener las notas semanales.' }); }
+});
+
+// POST /ruge/evaluaciones — crea o actualiza la nota de una semana.
+// Body: { vendedor, tienda, semana (cualquier día de la semana), conocimiento…embudo, comentarios: { var: texto } }
+app.post('/ruge/evaluaciones', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  if (evEsVendedor(req)) return res.status(403).json({ success: false, message: 'Sin permiso.' });
+  try {
+    const b = req.body || {};
+    const vendedor = evNombre(b.vendedor);
+    const semana = lunesIso(b.semana || '');
+    if (!vendedor || !semana) return res.status(400).json({ success: false, message: 'vendedor y semana son obligatorios.' });
+    if (semana > hoyLimaIso()) return res.status(400).json({ success: false, message: 'No se puede evaluar una semana que aún no empieza.' });
+    const notas = RUGE_VARS.map(k => evNota(b[k]));
+    if (notas.some(n => n === null)) return res.status(400).json({ success: false, message: 'Califica las 5 variables (1 a 5).' });
+    const com = {};
+    const faltan = [];
+    RUGE_VARS.forEach((k, i) => {
+      const t = String((b.comentarios || {})[k] || '').trim().slice(0, 600);
+      if (t) com[k] = t;
+      if ([1, 2, 5].includes(notas[i]) && !t) faltan.push(k);
+    });
+    if (faltan.length) return res.status(400).json({ success: false, message: 'Las notas 1, 2 y 5 necesitan un comentario.', faltan });
+    const { rows } = await pgPool.query(`
+      INSERT INTO ruge_evaluaciones (vendedor, semana, tienda, ${RUGE_VARS.join(', ')}, comentarios, evaluador)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      ON CONFLICT (vendedor, semana) DO UPDATE SET tienda = EXCLUDED.tienda,
+        ${RUGE_VARS.map(k => `${k} = EXCLUDED.${k}`).join(', ')}, comentarios = EXCLUDED.comentarios,
+        evaluador = EXCLUDED.evaluador, actualizado_en = now()
+      RETURNING id, vendedor, to_char(semana,'YYYY-MM-DD') AS semana, tienda, ${RUGE_VARS.join(', ')}, comentarios, evaluador, actualizado_en,
+        round((${RUGE_VARS.join(' + ')}) / 5.0, 2)::float AS nota`,
+      [vendedor, semana, String(b.tienda || '').trim().toUpperCase() || null, ...notas, JSON.stringify(com), evQuien(req)]);
+    res.json({ success: true, evaluacion: rows[0] });
+  } catch (e) { console.error('❌ POST /ruge/evaluaciones', e); res.status(500).json({ success: false, message: 'No se pudo guardar la nota semanal.' }); }
 });
 
 // GET /eval-soporte?vendedor=&desde=&hasta=  → bitácora del supervisor
