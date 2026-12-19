@@ -12,6 +12,7 @@ const compression = require('compression');
 const { Pool } = require('pg');
 const { aplicarSeguridad, crearRequireAuth, firmarTokenServicio, aplicarReglas } = require('./_security');
 const { aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede, cuerpoDeSuEquipo } = require('./_alcance');
+const ruge = require('./_ruge');
 
 const app = express();
 const PORT = process.env.PORT || 4004;
@@ -31,7 +32,7 @@ aplicarReglas(app, [
   { rutas: ['/gestion-kommo'], nivel: 'jefatura', metodos: ['PUT', 'DELETE'], modulos: ['gestion-kommo'] },
   { rutas: ['/control-supervisor'], nivel: 'jefatura', modulos: ['registro-supervisor', 'control-supervisor', 'gestion-supervisor'] },
   { rutas: ['/cierre-diario'], nivel: 'jefatura', modulos: ['cierre-diario-realzza'], jefaturaRz: true },
-  { rutas: ['/eval-vendedor', '/eval-soporte'], nivel: 'jefatura', modulos: ['evaluacion-vendedor'] },
+  { rutas: ['/eval-vendedor', '/eval-soporte', '/ruge'], nivel: 'jefatura', modulos: ['evaluacion-vendedor'] },
   { rutas: ['/bonos-manuales'], nivel: 'jefatura', modulos: ['pago-bonos'] },
   { rutas: ['/cartera-piso'], nivel: 'jefatura', modulos: ['avance-cartera', 'tendencia-cartera'] },
   { rutas: ['/productos-inventario'], nivel: 'jefatura', modulos: ['logistica-inventario'] },
@@ -64,6 +65,8 @@ aplicarAlcance(app, [
   { ruta: ['/cierre-diario', '/cierre-diario/sugerido'], modulos: ['cierre-diario-realzza'], jefaturaRz: true, tienda: 'tienda', libre: true },
   { ruta: '/eval-soporte', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
   { ruta: '/ruge/evaluaciones', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
+  { ruta: '/ruge/supervisores', modulos: ['evaluacion-vendedor'], tiendaCap: true,
+    forma: (d, ctx) => (ctx.global && !ctx.propio ? d : ruge.soloTiendas(d, (t) => !ctx.propio && ctx.sedeOk(t, true))) },
   { ruta: '/eval-vendedor', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', cap: true,
     forma: (d, ctx, filtrar) => {
       const suyos = (o) => Object.fromEntries(Object.entries(o || {}).filter(([v]) => filtrar([{ vendedor: v }]).length));
@@ -83,7 +86,9 @@ aplicarAlcance(app, [
   { ruta: '/control-supervisor', metodo: 'POST', modulos: MODS_SUPERVISOR, antes: registroPropio() },
   // Ediciones: solo filas de su sede.
   { ruta: '/cierre-diario', metodo: 'POST', modulos: ['cierre-diario-realzza'], jefaturaRz: true, antes: cuerpoDeSuSede('tienda', true) },
-  { ruta: ['/eval-vendedor', '/eval-soporte', '/ruge/evaluaciones'], metodo: 'POST', modulos: ['evaluacion-vendedor'], tiendaCap: true, antes: cuerpoDeSuEquipo('vendedor', 'tienda') },
+  { ruta: ['/eval-vendedor', '/eval-soporte', '/ruge/evaluaciones', '/ruge/exclusiones'], metodo: 'POST', modulos: ['evaluacion-vendedor'], tiendaCap: true, antes: cuerpoDeSuEquipo('vendedor', 'tienda') },
+  { ruta: '/ruge/exclusiones/:id', metodo: 'DELETE', modulos: ['evaluacion-vendedor'], tiendaCap: true,
+    antes: filaPropia('SELECT tienda AS sede, vendedor AS asesor FROM ruge_exclusiones WHERE id::text = ANY($1)', { rz: true }) },
   { ruta: '/eval-soporte/:id', metodo: 'DELETE', modulos: ['evaluacion-vendedor'], tiendaCap: true,
     antes: filaPropia('SELECT tienda AS sede, vendedor AS asesor FROM eval_soporte WHERE id::text = ANY($1)', { rz: true, cap: true }) },
   { ruta: '/cartera-piso/:anio/:mes', metodo: 'PUT', modulos: ['tendencia-cartera', 'avance-cartera'], soloGlobal: true },
@@ -2621,6 +2626,140 @@ app.post('/ruge/evaluaciones', async (req, res) => {
     res.json({ success: true, evaluacion: rows[0] });
   } catch (e) { console.error('❌ POST /ruge/evaluaciones', e); res.status(500).json({ success: false, message: 'No se pudo guardar la nota semanal.' }); }
 });
+
+// ── Cumplimiento de los supervisores (cálculo y reglas en _ruge.js) ───────────────
+// · ruge_equipo: foto del equipo de cada semana. Se refresca de lunes a sábado con el CAP y
+//   después queda congelada, para que una baja o un ingreso no cambie las semanas pasadas.
+// · ruge_exclusiones: a quién no tocaba evaluar esa semana, con motivo y quién lo marcó.
+let rugeSupListo = false;
+async function ensureRugeSupervision() {
+  if (rugeSupListo) return;
+  await pgPool.query(`
+    CREATE TABLE IF NOT EXISTS ruge_equipo (
+      semana DATE NOT NULL, vendedor TEXT NOT NULL, tienda TEXT NOT NULL, supervisor TEXT,
+      PRIMARY KEY (semana, vendedor)
+    );
+    CREATE TABLE IF NOT EXISTS ruge_exclusiones (
+      id BIGSERIAL PRIMARY KEY, semana DATE NOT NULL, vendedor TEXT NOT NULL, tienda TEXT NOT NULL,
+      motivo TEXT NOT NULL, registrado_por TEXT, creado_en TIMESTAMPTZ NOT NULL DEFAULT now(),
+      UNIQUE (semana, vendedor)
+    );
+    ALTER TABLE ruge_equipo ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE ruge_exclusiones ENABLE ROW LEVEL SECURITY;
+  `);
+  rugeSupListo = true;
+}
+/** Actualiza la foto del equipo de la semana en curso (el domingo ya no se toca). */
+async function fotoEquipoSemana() {
+  const hoy = hoyLimaIso(), semana = lunesIso(hoy);
+  if (hoy > ruge.sumarDias(semana, 5) || semana < ruge.PRUEBA_DESDE) return;
+  await ensureRugeSupervision();
+  await pgPool.query(`
+    WITH cap AS (
+      SELECT DISTINCT ON (1) UPPER(regexp_replace(TRIM(vendedor), '\\s+', ' ', 'g')) AS vendedor,
+             CASE WHEN sede ILIKE '%PIURA%' THEN 'REALZZA PIURA' WHEN sede ILIKE '%LIMA%' THEN 'REALZZA LIMA' ELSE 'REALZZA' END AS tienda,
+             NULLIF(TRIM(supervisor), '') AS supervisor
+      FROM cap_asesores WHERE UPPER(TRIM(estado)) = 'ACTIVO' AND sede ILIKE 'REALZZA%' ORDER BY 1, id DESC
+    ), fuera AS (
+      DELETE FROM ruge_equipo e WHERE e.semana = $1 AND EXISTS (SELECT 1 FROM cap)
+        AND NOT EXISTS (SELECT 1 FROM cap WHERE cap.vendedor = e.vendedor)
+    )
+    INSERT INTO ruge_equipo (semana, vendedor, tienda, supervisor) SELECT $1, vendedor, tienda, supervisor FROM cap
+    ON CONFLICT (semana, vendedor) DO UPDATE SET tienda = EXCLUDED.tienda, supervisor = EXCLUDED.supervisor
+      WHERE (ruge_equipo.tienda, ruge_equipo.supervisor) IS DISTINCT FROM (EXCLUDED.tienda, EXCLUDED.supervisor)`, [semana]);
+}
+async function cumplimientoSupervisores(anio, mes) {
+  await ensureRugeSupervision();
+  await fotoEquipoSemana();
+  const hoy = hoyLimaIso();
+  const lunes = ruge.semanasDelMes(anio, mes, hoy);
+  const q = (sql) => pgPool.query(sql, [lunes]).then(r => r.rows);
+  const equipo = await q(`SELECT to_char(semana,'YYYY-MM-DD') AS semana, vendedor, tienda, supervisor FROM ruge_equipo WHERE semana = ANY($1::date[])`);
+  const notas = await q(`
+    SELECT to_char(semana,'YYYY-MM-DD') AS semana, vendedor, tienda, ${RUGE_VARS.join(', ')}, evaluador,
+           to_char(creado_en AT TIME ZONE 'America/Lima', 'YYYY-MM-DD') AS creado, round((${RUGE_VARS.join(' + ')}) / 5.0, 2)::float AS nota
+    FROM ruge_evaluaciones WHERE semana = ANY($1::date[])`);
+  const exclusiones = await q(`SELECT id, to_char(semana,'YYYY-MM-DD') AS semana, vendedor, tienda, motivo, registrado_por FROM ruge_exclusiones WHERE semana = ANY($1::date[])`);
+  return ruge.cumplimiento({ anio, mes, hoy, equipo, notas, exclusiones });
+}
+
+// GET /ruge/supervisores?anio=&mes=  → semanas del mes, por tienda, y resumen
+app.get('/ruge/supervisores', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    const hoy = hoyLimaIso();
+    const anio = parseInt(req.query.anio, 10) || +hoy.slice(0, 4), mes = parseInt(req.query.mes, 10) || +hoy.slice(5, 7);
+    if (mes < 1 || mes > 12) return res.status(400).json({ success: false, message: 'Mes inválido.' });
+    res.json(await cumplimientoSupervisores(anio, mes));
+  } catch (e) { console.error('❌ GET /ruge/supervisores', e); res.status(500).json({ success: false, message: 'No se pudo obtener el cumplimiento de los supervisores.' }); }
+});
+
+// POST /ruge/exclusiones { vendedor, tienda, semana, motivo } — esa semana no corresponde evaluarlo.
+app.post('/ruge/exclusiones', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    const b = req.body || {};
+    const vendedor = evNombre(b.vendedor), tienda = String(b.tienda || '').trim().toUpperCase(), motivo = evNombre(b.motivo);
+    const semana = lunesIso(b.semana || '');
+    if (!vendedor || !semana || !ruge.TIENDAS.includes(tienda)) return res.status(400).json({ success: false, message: 'Faltan datos del asesor o la semana.' });
+    if (!ruge.MOTIVOS_EXCLUSION.includes(motivo)) return res.status(400).json({ success: false, message: 'Elige un motivo válido.' });
+    if (semana < ruge.PRUEBA_DESDE || semana > hoyLimaIso()) return res.status(400).json({ success: false, message: 'Esa semana no se está midiendo.' });
+    await ensureRugeSupervision();
+    await pgPool.query(`INSERT INTO ruge_exclusiones (semana, vendedor, tienda, motivo, registrado_por) VALUES ($1,$2,$3,$4,$5)
+      ON CONFLICT (semana, vendedor) DO UPDATE SET motivo = EXCLUDED.motivo, tienda = EXCLUDED.tienda, registrado_por = EXCLUDED.registrado_por, creado_en = now()`,
+      [semana, vendedor, tienda, motivo, evQuien(req)]);
+    res.json({ success: true });
+  } catch (e) { console.error('❌ POST /ruge/exclusiones', e); res.status(500).json({ success: false, message: 'No se pudo guardar.' }); }
+});
+
+app.delete('/ruge/exclusiones/:id', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    await ensureRugeSupervision();
+    const { rowCount } = await pgPool.query('DELETE FROM ruge_exclusiones WHERE id = $1', [parseInt(req.params.id, 10) || 0]);
+    res.json({ success: rowCount > 0 });
+  } catch (e) { console.error('❌ DELETE /ruge/exclusiones', e); res.status(500).json({ success: false, message: 'No se pudo quitar.' }); }
+});
+
+/** Recordatorio del miércoles y del sábado (10:00) a quien tiene UNA tienda a cargo y le faltan asesores. */
+async function recordarEvaluaciones(hoy, dia) {
+  const jueves = ruge.sumarDias(lunesIso(hoy), 3);
+  const { semanas } = await cumplimientoSupervisores(+jueves.slice(0, 4), +jueves.slice(5, 7));
+  const s = semanas.find(x => x.lunes === lunesIso(hoy));
+  if (!s || s.prueba) return 0;
+  const { rows } = await pgPool.query(`
+    SELECT p.*, u.sede, u.sedes FROM push_suscripciones p JOIN usuarios u ON u.usuario = p.usuario
+    WHERE u.activo AND lower(u.rol) IN ('gerente', 'supervisor') AND u.modulos::jsonb ? 'evaluacion-vendedor'`);
+  let n = 0;
+  for (const sub of rows) {
+    const sedes = [].concat(sub.sedes || [], sub.sede || []).map(x => String(x || '').toLowerCase());
+    if (!sedes.some(x => x.startsWith('realzza')) || sedes.includes('todas')) continue;
+    const suyas = tiendasDeUsuario(sub);
+    const ts = s.tiendas.filter(t => suyas.includes(t.tienda));
+    const faltan = ts.reduce((a, t) => a + t.faltan, 0), total = ts.reduce((a, t) => a + t.esperados, 0);
+    if (!faltan) continue;
+    const body = `Te ${faltan === 1 ? 'falta 1 asesor' : `faltan ${faltan} asesores`} de ${total} por evaluar. ${dia === 6 ? 'Vence HOY a la medianoche.' : 'Vence el sábado.'}`;
+    if (await enviarPush(sub, { title: '🎯 Evaluación semanal de tu equipo', body, tag: 'ruge-semana', url: '/' })) n++;
+  }
+  return n;
+}
+let ultimaFotoEquipo = '';
+async function revisarEvaluacionesSemana() {
+  if (!pgPool || process.env.PUSH_SCHEDULER === 'off') return;
+  try {
+    const ts = ahoraLima().ts, hoy = ts.slice(0, 10), hora = ts.slice(0, 13);
+    if (ultimaFotoEquipo !== hora) { await fotoEquipoSemana(); ultimaFotoEquipo = hora; }
+    const dia = new Date(`${hoy}T12:00:00Z`).getUTCDay();
+    const [hh, mm] = ts.slice(11, 16).split(':').map(Number);
+    if ((dia !== 3 && dia !== 6) || hh !== 10 || mm >= 5) return;
+    await ensurePush();
+    if (!(await reclamarEnvio(hoy, 'ruge-semana'))) return;
+    const n = await recordarEvaluaciones(hoy, dia);
+    await pgPool.query('UPDATE push_envios SET enviados = $3 WHERE fecha = $1 AND corte = $2', [hoy, 'ruge-semana', n]);
+  } catch (e) { console.error('❌ revisarEvaluacionesSemana', e.message); }
+}
+setTimeout(revisarEvaluacionesSemana, 25000);
+setInterval(revisarEvaluacionesSemana, 60000);
 
 // GET /eval-soporte?vendedor=&desde=&hasta=  → bitácora del supervisor
 app.get('/eval-soporte', async (req, res) => {
