@@ -238,6 +238,8 @@ const denegar = (req, res, motivo) => {
  *   forma       transforma la respuesta cuando no es una lista simple: (datos, ctx, filtrar) => datos.
  *   jefaturaRz  también pasa la jefatura Realzza aunque no tenga el módulo (Plantilla de Cierre).
  *   tiendaCap   jefatura con sede "todas" que en el CAP tiene tienda(s) Realzza a cargo: solo esas.
+ *   todoCon     módulo que, asignado a una jefatura de tienda, le abre TODAS las filas de esa ruta
+ *               (p. ej. 'gestion': jefatura de Realzza Chiclayo que además ve la gestión de Call).
  *   antes       paso previo: (req, ctx, base) — devolver false = 403.
  */
 function aplicarAlcance(app, reglas) {
@@ -258,6 +260,7 @@ function aplicarAlcance(app, reglas) {
         const suyas = await tiendasACargo(ctx);
         if (suyas.length) { ctx.global = false; ctx.claves = suyas; ctx.tiendas = suyas.map(tiendaDe); }
       }
+      if (r.todoCon && !ctx.propio && ctx.modulos.has(r.todoCon)) ctx.global = true;
       const limitado = !ctx.global && (!ctx.propio || r.porSede);
       if (r.soloGlobal && (limitado || ctx.propio)) return denegar(req, res, 'solo jefatura general');
       if (limitado && r.cap) ctx.asesoresSede = new Set((await capBD()).filter(a => ctx.sedeOk(a.sede)).map(a => a.nombre));

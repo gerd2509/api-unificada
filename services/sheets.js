@@ -59,7 +59,7 @@ aplicarAlcance(app, [
   { ruta: ['/data/postventa', '/data/pv[a-z]+'], modulos: ['post-venta', 'gestion-post-venta'], libre: true },
   { ruta: '/gestion-call', modulos: ['mi-panel', 'agendamientos', 'agendamientos-kommo', 'gestion', 'cierre', 'avance-cartera', 'tendencia-cartera',
       'embudos-gestion', 'seguimiento-135', 'limpieza-bbdd'],
-    asesor: 'ASESOR CONTACT', sede: 'SEDE', dni: 'DNI CLIENTE', compartir: ['agendamientos', 'agendamientos-kommo'] },
+    todoCon: 'gestion', asesor: 'ASESOR CONTACT', sede: 'SEDE', dni: 'DNI CLIENTE', compartir: ['agendamientos', 'agendamientos-kommo'] },
   { ruta: '/gestion-realzza', modulos: ['mi-panel', 'agendamientos-campo', 'gestion-campo', 'cierre', 'avance-cartera', 'tendencia-cartera', 'embudos-gestion',
       'seguimiento-135', 'limpieza-bbdd', 'actividad-realzza', 'registro-supervisor', 'control-supervisor'],
     asesor: 'ASESOR REALZZA', sede: 'SEDE', rz: true, cap: true, compartir: ['agendamientos-campo'] },
@@ -73,7 +73,7 @@ aplicarAlcance(app, [
   ...['PUT', 'DELETE'].flatMap(metodo => [
     { ruta: '/gestion-realzza/:id', metodo, modulos: ['gestion-campo'],
       antes: filaPropia('SELECT sede, asesor_realzza AS asesor FROM gestion_realzza WHERE id::text = ANY($1)', { rz: true, cap: true }) },
-    { ruta: '/gestion-call/:id', metodo, modulos: ['gestion'],
+    { ruta: '/gestion-call/:id', metodo, modulos: ['gestion'], todoCon: 'gestion',
       antes: filaPropia('SELECT sede, asesor_contact AS asesor FROM gestion_call WHERE id::text = ANY($1)') },
     { ruta: '/gestion-sedes-deriv/:id', metodo, modulos: ['gestion-derivaciones-sede'],
       antes: filaPropia(`SELECT sede, COALESCE(NULLIF(asesor_ferrenafe,''), asesor_lambayeque) AS asesor FROM gestion_sedes_deriv WHERE id::text = ANY($1)`) },
