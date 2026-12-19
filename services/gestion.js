@@ -62,12 +62,12 @@ aplicarAlcance(app, [
   { ruta: '/control-supervisor', modulos: MODS_SUPERVISOR, asesor: 'asesor', cap: true },
   // La Plantilla de Cierre se abre desde el Cronograma, que ve toda la jefatura Realzza.
   { ruta: ['/cierre-diario', '/cierre-diario/sugerido'], modulos: ['cierre-diario-realzza'], jefaturaRz: true, tienda: 'tienda', libre: true },
-  { ruta: '/eval-soporte', modulos: ['evaluacion-vendedor'], asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
-  { ruta: '/ruge/evaluaciones', modulos: ['evaluacion-vendedor'], asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
-  { ruta: '/eval-vendedor', modulos: ['evaluacion-vendedor'], asesor: 'vendedor', cap: true,
+  { ruta: '/eval-soporte', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
+  { ruta: '/ruge/evaluaciones', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
+  { ruta: '/eval-vendedor', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', cap: true,
     forma: (d, ctx, filtrar) => {
       const suyos = (o) => Object.fromEntries(Object.entries(o || {}).filter(([v]) => filtrar([{ vendedor: v }]).length));
-      return { ...d, evaluaciones: filtrar(d.evaluaciones), soporte: suyos(d.soporte), embudo: suyos(d.embudo) };
+      return { ...d, tiendas: ctx.global ? null : ctx.tiendas, evaluaciones: filtrar(d.evaluaciones), soporte: suyos(d.soporte), embudo: suyos(d.embudo) };
     } },
   { ruta: '/bonos-manuales', modulos: ['pago-bonos'], asesor: 'asesor', cap: true },
   { ruta: '/cartera-piso/meses', modulos: ['tendencia-cartera', 'avance-cartera'], libre: true },
@@ -83,8 +83,8 @@ aplicarAlcance(app, [
   { ruta: '/control-supervisor', metodo: 'POST', modulos: MODS_SUPERVISOR, antes: registroPropio() },
   // Ediciones: solo filas de su sede.
   { ruta: '/cierre-diario', metodo: 'POST', modulos: ['cierre-diario-realzza'], jefaturaRz: true, antes: cuerpoDeSuSede('tienda', true) },
-  { ruta: ['/eval-vendedor', '/eval-soporte', '/ruge/evaluaciones'], metodo: 'POST', modulos: ['evaluacion-vendedor'], antes: cuerpoDeSuEquipo('vendedor', 'tienda') },
-  { ruta: '/eval-soporte/:id', metodo: 'DELETE', modulos: ['evaluacion-vendedor'],
+  { ruta: ['/eval-vendedor', '/eval-soporte', '/ruge/evaluaciones'], metodo: 'POST', modulos: ['evaluacion-vendedor'], tiendaCap: true, antes: cuerpoDeSuEquipo('vendedor', 'tienda') },
+  { ruta: '/eval-soporte/:id', metodo: 'DELETE', modulos: ['evaluacion-vendedor'], tiendaCap: true,
     antes: filaPropia('SELECT tienda AS sede, vendedor AS asesor FROM eval_soporte WHERE id::text = ANY($1)', { rz: true, cap: true }) },
   { ruta: '/cartera-piso/:anio/:mes', metodo: 'PUT', modulos: ['tendencia-cartera', 'avance-cartera'], soloGlobal: true },
   { ruta: '/cartera-piso/:anio/:mes', metodo: 'DELETE', modulos: ['tendencia-cartera', 'avance-cartera'], soloGlobal: true },

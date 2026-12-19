@@ -68,7 +68,10 @@ const permisosBD = conCache(30 * 1000, async () => {
 });
 /** Asesores (activos o no) del CAP con su sede: para tablas que no guardan la sede. */
 const capBD = conCache(5 * 60 * 1000, async () =>
-  (await pool.query('SELECT vendedor, sede FROM cap_asesores')).rows.map(r => ({ nombre: normNombre(r.vendedor), sede: r.sede })));
+  (await pool.query('SELECT vendedor, sede, supervisor, gerente, estado FROM cap_asesores')).rows.map(r => ({
+    nombre: normNombre(r.vendedor), sede: r.sede, activo: normNombre(r.estado) === 'ACTIVO',
+    jefes: [r.supervisor, r.gerente].map(normNombre).filter(Boolean),
+  })));
 /** DNIs de la cartera asignada a esas sedes en el mes (cartera de piso guardada). */
 const carteraBD = conCache(5 * 60 * 1000, async (claves, anio, mes) => {
   const sedes = claves.split(',');
@@ -156,6 +159,15 @@ function alcanceDe(req) {
   return ctx;
 }
 
+/** Tiendas Realzza que el usuario tiene a cargo según el CAP (supervisor o gerente de asesores
+ *  activos). "Henry Cedron" = "CEDRON SOTO HENRY ENRIQUE": cuentan todas las palabras de su nombre. */
+async function tiendasACargo(ctx) {
+  const mios = [...ctx.nombres].map(n => n.split(' ')).filter(p => p.length >= 2);
+  const esJefe = (j) => { const t = new Set(j.split(' ')); return mios.some(p => p.every(x => t.has(x))); };
+  return [...new Set((await capBD()).filter(a => a.activo && normSede(a.sede).startsWith('realzza') && a.jefes.some(esJefe))
+    .map(a => normSede(a.sede)))];
+}
+
 const valores = (fila, cols) => (cols instanceof RegExp ? Object.keys(fila).filter(c => cols.test(c)) : [].concat(cols)).map(c => fila[c]);
 
 /** ¿Puede ver la fila? `r` = regla de la ruta, `base` = DNIs de su cartera (si aplica). */
@@ -225,6 +237,7 @@ const denegar = (req, res, motivo) => {
  *   identidad   parámetro con el asesor: si no es él mismo, se reemplaza por el de la sesión.
  *   forma       transforma la respuesta cuando no es una lista simple: (datos, ctx, filtrar) => datos.
  *   jefaturaRz  también pasa la jefatura Realzza aunque no tenga el módulo (Plantilla de Cierre).
+ *   tiendaCap   jefatura con sede "todas" que en el CAP tiene tienda(s) Realzza a cargo: solo esas.
  *   antes       paso previo: (req, ctx, base) — devolver false = 403.
  */
 function aplicarAlcance(app, reglas) {
@@ -241,6 +254,10 @@ function aplicarAlcance(app, reglas) {
     if (!r) return (metodo !== 'GET' && req.reglaOk) ? next() : denegar(req, res, 'ruta no habilitada');
     if (!ctx.tiene(r.modulos) && !(r.jefaturaRz && ctx.jefaturaRz)) return denegar(req, res, 'sin el módulo');
     try {
+      if (r.tiendaCap && ctx.global && !ctx.propio) {
+        const suyas = await tiendasACargo(ctx);
+        if (suyas.length) { ctx.global = false; ctx.claves = suyas; ctx.tiendas = suyas.map(tiendaDe); }
+      }
       const limitado = !ctx.global && (!ctx.propio || r.porSede);
       if (r.soloGlobal && (limitado || ctx.propio)) return denegar(req, res, 'solo jefatura general');
       if (limitado && r.cap) ctx.asesoresSede = new Set((await capBD()).filter(a => ctx.sedeOk(a.sede)).map(a => a.nombre));
