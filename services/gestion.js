@@ -33,6 +33,7 @@ aplicarReglas(app, [
   { rutas: ['/control-supervisor'], nivel: 'jefatura', modulos: ['registro-supervisor', 'control-supervisor', 'gestion-supervisor'] },
   { rutas: ['/cierre-diario'], nivel: 'jefatura', modulos: ['cierre-diario-realzza'], jefaturaRz: true },
   { rutas: ['/eval-vendedor', '/eval-soporte', '/ruge'], nivel: 'jefatura', modulos: ['evaluacion-vendedor'] },
+  { rutas: ['/pizarra'], nivel: 'jefatura', modulos: ['pizarra-metas'] },
   { rutas: ['/bonos-manuales'], nivel: 'jefatura', modulos: ['pago-bonos'] },
   { rutas: ['/cartera-piso'], nivel: 'jefatura', modulos: ['avance-cartera', 'tendencia-cartera'] },
   { rutas: ['/productos-inventario'], nivel: 'jefatura', modulos: ['logistica-inventario'] },
@@ -55,7 +56,11 @@ aplicarAlcance(app, [
   { ruta: '/gestion', modulos: ['mi-panel', 'gestion-sede', 'control-gestion-sede', 'cierre-gestion-sedes', 'avance-cartera', 'tendencia-cartera'], asesor: 'asesor', sede: 'sede' },
   { ruta: '/evolucion', modulos: ['control-gestion-sede'], asesor: 'asesor', sede: 'sede',
     forma: (d, ctx, filtrar) => ({ porDia: filtrar(d.porDia), asesores: filtrar(d.asesores) }) },
-  { ruta: '/call-sedes', modulos: ['mi-panel', 'cierre-gestion-sedes', 'control-call-sedes', 'evolucion-registros', 'embudos-gestion'], asesor: 'asesor', sede: 'sede', identidad: 'asesor' },
+  { ruta: '/call-sedes', modulos: ['mi-panel', 'cierre-gestion-sedes', 'control-call-sedes', 'evolucion-registros', 'embudos-gestion', 'gestion-call-sedes', 'agendamientos-sedes'],
+    asesor: 'asesor', sede: 'sede', identidad: 'asesor', compartir: ['agendamientos-sedes'] },
+  // Pizarra de Metas: una por sede y día; cada quien solo la de su(s) sede(s).
+  { ruta: '/pizarra', modulos: ['pizarra-metas'], libre: true, antes: (req, ctx) => !ctx.propio && ctx.sedeOk(req.query.sede) },
+  { ruta: '/pizarra', metodo: 'PUT', modulos: ['pizarra-metas'], antes: (req, ctx) => !ctx.propio && ctx.sedeOk(req.body?.sede) },
   { ruta: '/gestion-kommo', modulos: ['mi-panel', 'agendamientos-kommo', 'gestion-kommo', 'cierre', 'embudos-gestion', 'actividad-realzza', 'listado-kommo-realzza', 'registro-supervisor', 'control-supervisor'],
     asesor: ['asesor', 'ASESOR CONTACT', 'ASESOR REALZZA'], sede: ['sede', 'SEDE'], cap: true, compartir: ['agendamientos-kommo'] },
   { ruta: ['/gestion-kommo/embudo-mp', '/gestion-kommo/ventas-mp'], modulos: ['embudo-market-place'], tienda: 'tienda', libre: true },
@@ -621,6 +626,53 @@ app.post('/call-sedes/sync', async (req, res) => {
     } finally { client.release(); }
     res.json({ success: true, leidas: data.length, validas: filas.length, insertados, duplicados: filas.length - insertados });
   } catch (e) { console.error('❌ POST /call-sedes/sync:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+// ── Pizarra de Metas: lo que cada sede anota por día (antes quedaba solo en el navegador) ──
+let pizarraSchemaLista = false;
+async function ensurePizarraSchema() {
+  if (!pgPool || pizarraSchemaLista) return;
+  await pgPool.query(`
+    CREATE TABLE IF NOT EXISTS pizarra_metas (
+      sede            TEXT NOT NULL,
+      fecha           DATE NOT NULL,
+      data            JSONB NOT NULL,
+      actualizado_por TEXT,
+      actualizado_en  TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (sede, fecha)
+    );`);
+  pizarraSchemaLista = true;
+}
+/** { sede, fecha } válidos o null. La sede es su clave: 'ferrenafe', 'lambayeque'… */
+const claveDePizarra = (o) => {
+  const sede = txt(o?.sede).toLowerCase(), fecha = txt(o?.fecha);
+  return /^[a-z0-9]{3,40}$/.test(sede) && /^\d{4}-\d{2}-\d{2}$/.test(fecha) ? { sede, fecha } : null;
+};
+// GET /pizarra?sede=&fecha= → { data, actualizado_en } (data null = ese día no se llenó).
+app.get('/pizarra', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const k = claveDePizarra(req.query);
+  if (!k) return res.status(400).json({ success: false, message: 'Faltan sede y fecha.' });
+  try {
+    await ensurePizarraSchema();
+    res.set('Cache-Control', 'no-store');
+    const { rows } = await pgPool.query('SELECT data, actualizado_en FROM pizarra_metas WHERE sede = $1 AND fecha = $2', [k.sede, k.fecha]);
+    res.json(rows[0] || { data: null, actualizado_en: null });
+  } catch (e) { console.error('❌ GET /pizarra:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+// PUT /pizarra { sede, fecha, data } → guarda la pizarra completa de ese día.
+app.put('/pizarra', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const k = claveDePizarra(req.body), data = req.body?.data;
+  if (!k || !data || typeof data !== 'object' || Array.isArray(data)) return res.status(400).json({ success: false, message: 'Faltan sede, fecha o datos.' });
+  try {
+    await ensurePizarraSchema();
+    await pgPool.query(
+      `INSERT INTO pizarra_metas (sede, fecha, data, actualizado_por) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (sede, fecha) DO UPDATE SET data = EXCLUDED.data, actualizado_por = EXCLUDED.actualizado_por, actualizado_en = now()`,
+      [k.sede, k.fecha, JSON.stringify(data), req.usuario?.usuario || null]);
+    res.json({ success: true });
+  } catch (e) { console.error('❌ PUT /pizarra:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
 });
 
 // GET /call-sedes?desde=&hasta=&sede= — lista call-sedes desde la BD (fuente única).

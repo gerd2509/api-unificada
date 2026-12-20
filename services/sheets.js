@@ -41,6 +41,7 @@ aplicarReglas(app, [
 ]);
 // Qué puede LEER cada uno (ver _alcance.js). Un endpoint nuevo que no esté aquí responde 403
 // a todos menos al administrador.
+const DERIV_PROPIA = filaPropia(`SELECT sede, COALESCE(NULLIF(asesor_ferrenafe,''), asesor_lambayeque) AS asesor FROM gestion_sedes_deriv WHERE id::text = ANY($1)`);
 const MODS_LOGISTICA = ['logistica-registrar', 'logistica-entregas', 'logistica-calendario', 'logistica-despacho', 'logistica-rutas', 'logistica-inventario'];
 aplicarAlcance(app, [
   { ruta: ['/permisos', '/health'], modulos: ['*'], libre: true },
@@ -79,8 +80,9 @@ aplicarAlcance(app, [
       antes: filaPropia('SELECT sede, asesor_realzza AS asesor FROM gestion_realzza WHERE id::text = ANY($1)', { rz: true, cap: true }) },
     { ruta: '/gestion-call/:id', metodo, modulos: ['gestion'], todoCon: 'gestion',
       antes: filaPropia('SELECT sede, asesor_contact AS asesor FROM gestion_call WHERE id::text = ANY($1)') },
+    // La fila debe ser de su sede y, al editar, tampoco puede pasarla a una sede ajena.
     { ruta: '/gestion-sedes-deriv/:id', metodo, modulos: ['gestion-derivaciones-sede'],
-      antes: filaPropia(`SELECT sede, COALESCE(NULLIF(asesor_ferrenafe,''), asesor_lambayeque) AS asesor FROM gestion_sedes_deriv WHERE id::text = ANY($1)`) },
+      antes: async (req, ctx) => (await DERIV_PROPIA(req, ctx)) && (req.body?.sede === undefined || ctx.sedeOk(req.body.sede)) },
   ]),
 ]);
 
@@ -1309,6 +1311,8 @@ const SD_COLS = [
   'medio_primer_contacto', 'resultado_gestion', 'producto_interes', 'motivo_interes',
   'fecha_interes_derivacion', 'hora_interes_derivacion', 'comentario_derivacion',
 ];
+/** DNI de 8 dígitos o carnet de extranjería (9 o más, puede llevar letras). */
+const documentoValido = (v) => /^[A-Za-z0-9]{8,12}$/.test(String(v ?? '').replace(/[\s.-]/g, ''));
 let sdSchemaLista = false;
 async function ensureGestionSedesDerivSchema() {
   if (!pgPool || sdSchemaLista) return;
@@ -1341,6 +1345,8 @@ async function ensureGestionSedesDerivSchema() {
     -- hash de la fila del formulario → el sync solo AGREGA lo nuevo (no borra ni duplica).
     ALTER TABLE gestion_sedes_deriv ADD COLUMN IF NOT EXISTS hash_row TEXT;
     CREATE UNIQUE INDEX IF NOT EXISTS ux_gsd_hash ON gestion_sedes_deriv (hash_row) WHERE hash_row IS NOT NULL;
+    -- filas del formulario borradas a mano: el sync no las vuelve a traer.
+    CREATE TABLE IF NOT EXISTS gestion_sedes_deriv_borradas (hash_row TEXT PRIMARY KEY, borrado_en TIMESTAMPTZ NOT NULL DEFAULT now());
   `);
   sdSchemaLista = true;
 }
@@ -1392,6 +1398,8 @@ app.post('/gestion-sedes-deriv/sync', async (req, res) => {
       toStr(r['ASESOR LAMBAYEQUE']) || toStr(r['ASESOR FERREÑAFE']),
       toStr(r['MOTIVO INTERÉS']), toStr(r['CELULAR GESTIONADO']),
     ].join('|')).digest('hex');
+    const borradas = new Set((await pgPool.query('SELECT hash_row FROM gestion_sedes_deriv_borradas')).rows.map(r => r.hash_row));
+    const nuevas = filas.map(r => [...mapSedesDerivRow(r), hashDeriv(r)]).filter(a => !borradas.has(a[a.length - 1]));
     const cols = [...SD_COLS, 'hash_row'];
     const client = await pgPool.connect();
     let insertados = 0;
@@ -1400,11 +1408,10 @@ app.post('/gestion-sedes-deriv/sync', async (req, res) => {
       // Las registradas por plataforma (origen 'app') NUNCA se tocan.
       await client.query(`DELETE FROM gestion_sedes_deriv WHERE origen = 'sheet' AND hash_row IS NULL`);
       const CHUNK = 500;
-      for (let i = 0; i < filas.length; i += CHUNK) {
-        const chunk = filas.slice(i, i + CHUNK);
+      for (let i = 0; i < nuevas.length; i += CHUNK) {
+        const chunk = nuevas.slice(i, i + CHUNK);
         const params = [];
-        const tuples = chunk.map((r, idx) => {
-          const arr = [...mapSedesDerivRow(r), hashDeriv(r)];
+        const tuples = chunk.map((arr, idx) => {
           const base = idx * cols.length;
           params.push(...arr);
           return '(' + cols.map((_, j) => `$${base + j + 1}`).join(',') + ')';
@@ -1459,6 +1466,7 @@ app.post('/gestion-sedes-deriv', async (req, res) => {
   if (!sede || !asesor || !toStr(b.dni_cliente)) {
     return res.status(400).json({ success: false, message: 'Faltan campos obligatorios (sede, asesor, dni_cliente).' });
   }
+  if (!documentoValido(b.dni_cliente)) return res.status(400).json({ success: false, message: 'El DNI debe tener 8 dígitos (o el carnet de extranjería completo).' });
   try {
     await ensureGestionSedesDerivSchema();
     const esFerre = sede.toUpperCase().includes('FERRE');
@@ -1489,22 +1497,25 @@ app.put('/gestion-sedes-deriv/:id', async (req, res) => {
   if (!id) return res.status(400).json({ success: false, message: 'Falta id.' });
   try {
     await ensureGestionSedesDerivSchema();
-    const sede = toStr(b.sede);
-    const asesor = toStr(b.asesor);
-    const esFerre = sede.toUpperCase().includes('FERRE');
-    // Solo se editan las columnas visibles del módulo; estado_gestion / medio_primer_contacto /
-    // resultado_gestion se conservan intactos (no se sobreescriben para no borrarlos).
+    const actual = (await pgPool.query(
+      `SELECT sede, COALESCE(NULLIF(asesor_ferrenafe,''), asesor_lambayeque) AS asesor, dni_cliente FROM gestion_sedes_deriv WHERE id = $1`, [id])).rows[0];
+    if (!actual) return res.status(404).json({ success: false, message: 'No existe la derivación.' });
+    if (b.dni_cliente !== undefined && toStr(b.dni_cliente) !== toStr(actual.dni_cliente) && !documentoValido(b.dni_cliente)) {
+      return res.status(400).json({ success: false, message: 'El DNI debe tener 8 dígitos (o el carnet de extranjería completo).' });
+    }
+    // Solo se tocan los campos que llegan: uno que falte no se borra.
+    const cambios = {};
+    for (const c of ['dni_cliente', 'celular_gestionado', 'tipo_base', 'tipo_cliente', 'producto_interes', 'motivo_interes',
+      'fecha_interes_derivacion', 'hora_interes_derivacion', 'comentario_derivacion']) if (b[c] !== undefined) cambios[c] = toStr(b[c]);
+    if (b.sede !== undefined || b.asesor !== undefined) {
+      const sede = toStr(b.sede) || actual.sede || '', asesor = b.asesor !== undefined ? toStr(b.asesor) : (actual.asesor || '');
+      const esFerre = sede.toUpperCase().includes('FERRE');
+      Object.assign(cambios, { sede, asesor_lambayeque: esFerre ? '' : asesor, asesor_ferrenafe: esFerre ? asesor : '' });
+    }
+    const campos = Object.keys(cambios);
+    if (!campos.length) return res.status(400).json({ success: false, message: 'Nada para actualizar.' });
     const { rowCount } = await pgPool.query(
-      `UPDATE gestion_sedes_deriv SET
-         sede = $2, asesor_lambayeque = $3, asesor_ferrenafe = $4,
-         dni_cliente = $5, celular_gestionado = $6, tipo_base = $7, tipo_cliente = $8,
-         producto_interes = $9, motivo_interes = $10,
-         fecha_interes_derivacion = $11, hora_interes_derivacion = $12, comentario_derivacion = $13
-       WHERE id = $1`,
-      [id, sede, esFerre ? '' : asesor, esFerre ? asesor : '',
-       toStr(b.dni_cliente), toStr(b.celular_gestionado), toStr(b.tipo_base), toStr(b.tipo_cliente),
-       toStr(b.producto_interes), toStr(b.motivo_interes),
-       toStr(b.fecha_interes_derivacion), toStr(b.hora_interes_derivacion), toStr(b.comentario_derivacion)]);
+      `UPDATE gestion_sedes_deriv SET ${campos.map((c, i) => `${c} = $${i + 2}`).join(', ')} WHERE id = $1`, [id, ...Object.values(cambios)]);
     if (!rowCount) return res.status(404).json({ success: false, message: 'No existe la derivación.' });
     res.json({ success: true });
   } catch (e) { console.error('❌ PUT /gestion-sedes-deriv/:id:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
@@ -1517,8 +1528,12 @@ app.delete('/gestion-sedes-deriv/:id', async (req, res) => {
   if (!id) return res.status(400).json({ success: false, message: 'Falta id.' });
   try {
     await ensureGestionSedesDerivSchema();
-    const { rowCount } = await pgPool.query(`DELETE FROM gestion_sedes_deriv WHERE id = $1`, [id]);
-    if (!rowCount) return res.status(404).json({ success: false, message: 'No existe la derivación.' });
+    // Se recuerda su hash: si no, al sincronizar el formulario la fila borrada volvía a aparecer.
+    const { rows } = await pgPool.query(
+      `WITH d AS (DELETE FROM gestion_sedes_deriv WHERE id = $1 RETURNING hash_row),
+            g AS (INSERT INTO gestion_sedes_deriv_borradas (hash_row) SELECT hash_row FROM d WHERE hash_row IS NOT NULL ON CONFLICT DO NOTHING)
+       SELECT COUNT(*)::int AS n FROM d`, [id]);
+    if (!rows[0]?.n) return res.status(404).json({ success: false, message: 'No existe la derivación.' });
     res.json({ success: true });
   } catch (e) { console.error('❌ DELETE /gestion-sedes-deriv/:id:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
 });
@@ -1634,62 +1649,6 @@ async function ensureCapMaestros() {
   }
   capMaestrosLista = true;
 }
-// Lee la hoja "CAP" (para la migración inicial).
-async function leerCapSheet() {
-  const config = sheetsConfigs['capSedes'];
-  const auth = googleAuthConfigs[config.authKey];
-  const client = await auth.getClient();
-  const sheets = google.sheets({ version: 'v4', auth: client });
-  const resp = await sheets.spreadsheets.values.get({ spreadsheetId: config.spreadsheetId, range: config.range });
-  const rows = resp.data.values || [];
-  if (rows.length < 2) return [];
-  const [headersRaw, ...data] = rows;
-  const seen = {}; const H = [];
-  headersRaw.forEach(h => { if (!seen[h]) { seen[h] = 1; H.push(h); } else { H.push(`${h} (${seen[h]})`); seen[h]++; } });
-  return data.map(row => H.reduce((acc, h, i) => { acc[h] = row[i] || ''; return acc; }, {}));
-}
-function mapCapRow(r) {
-  return [
-    toStr(r['VENDEDOR']), toStr(r['SEDE']), toStr(r['SUPERVISOR']),
-    toStr(r['GERENTE DE TIENDA']), toStr(r['ZONA']), toStr(r['CANAL']),
-    (toStr(r['ESTADO']) || 'ACTIVO'), toStr(r['DNI']),
-  ];
-}
-
-// POST /cap/sync — migración/refresco: reemplaza la tabla con lo que hay en la hoja CAP.
-app.post('/cap/sync', async (req, res) => {
-  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
-  try {
-    await ensureCapSchema();
-    const data = await leerCapSheet();
-    const filas = data.filter(r => (r['VENDEDOR'] || '').toString().trim() !== '');
-    const client = await pgPool.connect();
-    let insertados = 0;
-    try {
-      await client.query('BEGIN');
-      await client.query('TRUNCATE cap_asesores RESTART IDENTITY');
-      const CHUNK = 500;
-      for (let i = 0; i < filas.length; i += CHUNK) {
-        const chunk = filas.slice(i, i + CHUNK);
-        const params = [];
-        const tuples = chunk.map((r, idx) => {
-          const arr = mapCapRow(r);
-          const base = idx * CAP_COLS.length;
-          params.push(...arr);
-          return '(' + CAP_COLS.map((_, j) => `$${base + j + 1}`).join(',') + ')';
-        });
-        await client.query(`INSERT INTO cap_asesores (${CAP_COLS.join(',')}) VALUES ${tuples.join(',')}`, params);
-        insertados += chunk.length;
-      }
-      await client.query('COMMIT');
-    } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
-    res.json({ success: true, leidas: data.length, insertados });
-  } catch (e) {
-    console.error('❌ POST /cap/sync:', e);
-    res.status(500).json({ success: false, message: 'Error interno del servidor.' });
-  }
-});
-
 // GET /cap?sede=&estado=&canal= — lista el CAP (fuente del CapSedesService).
 app.get('/cap', async (req, res) => {
   if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });

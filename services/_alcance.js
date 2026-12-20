@@ -192,9 +192,10 @@ function filaPermitida(fila, r, ctx, base) {
 // Lo único que un asesor recibe de las gestiones que OTRO hizo a un cliente suyo: hace falta
 // para que Agendamientos diga si ya fue atendido/reagendado. Sin asesor, celular ni comentarios.
 const CAMPOS_COMPARTIDOS = new Set(['Marca temporal', 'DNI CLIENTE', 'DNI CLIENTE REALZZA', 'RESULTADO DE GESTIÓN', 'MOTIVO INTERÉS',
-  'ESTADO DE GESTIÓN', 'ESTADO DE GESTIÓN REALZZA']);
+  'ESTADO DE GESTIÓN', 'ESTADO DE GESTIÓN REALZZA',
+  'marca', 'dni_cliente', 'resultado_gestion', 'motivo_interes', 'estado_gestion']);   // los mismos, con nombre de columna (/call-sedes)
 const soloCompartido = (fila) => Object.fromEntries(Object.entries(fila).map(([k, v]) => [k, CAMPOS_COMPARTIDOS.has(k) ? v : '']));
-const DNI_HOJA = ['DNI CLIENTE', 'DNI CLIENTE REALZZA'];
+const DNI_HOJA = ['DNI CLIENTE', 'DNI CLIENTE REALZZA', 'dni_cliente'];
 
 /** `map` convierte la fila de la BD a la que se envía. Se convierte de una en una y solo se guarda
  *  lo permitido: estas tablas son grandes y materializarlas enteras agota la memoria. */
@@ -274,7 +275,9 @@ function aplicarAlcance(app, reglas) {
       if (limitado && r.cap) ctx.asesoresSede = new Set((await capBD()).filter(a => ctx.sedeOk(a.sede)).map(a => a.nombre));
       let base = null;
       if (limitado && r.dni && ctx.modulos.has('avance-cartera') && ctx.claves.length) base = await carteraBD(ctx.claves.join(','), ...anioMes(req));
-      if (r.identidad && !ctx.esMio(req.query[r.identidad])) {
+      // Pantalla de agendamientos (sin pedir un asesor): se traen todas y `compartir` decide qué ve.
+      const pideCompartido = r.compartir && ctx.propio && !req.query[r.identidad] && ctx.tiene(r.compartir);
+      if (r.identidad && !pideCompartido && !ctx.esMio(req.query[r.identidad])) {
         if (ctx.propio || r.siempreMio) forzar(req, { [r.identidad]: (r.usaCC && ctx.cc) || ctx.nombrePropio || '-' });
       }
       if (r.tienda && (limitado || (ctx.propio && !r.asesor))) {

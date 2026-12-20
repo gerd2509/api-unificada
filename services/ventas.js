@@ -1492,14 +1492,13 @@ async function ensureMetaSede() {
   metaSedeLista = true;
 }
 
-// Total neto (con IGV) de una sede en un mes: ventas positivas − NC/Incautaciones (por mes de
-// afectación). `sedeLike` es el nombre corto (ej. CAYALTI) que hace match ILIKE con ventas.sede.
+// Total neto (con IGV) de una sede en un mes: TODAS las ventas del mes (la que luego se anuló
+// también suma en su mes) − NC/Incautaciones en su mes de afectación. Un mes cerrado no cambia. `sedeLike` es el nombre corto (ej. CAYALTI) que hace match ILIKE con ventas.sede.
 async function sedeTotalNeto(sedeLike, anio, mes) {
   const q = await pgPool.query(
     `SELECT
        COALESCE((SELECT SUM(monto_consolidado) FROM ventas
          WHERE sede ILIKE '%' || $1 || '%' AND mes_cv = $2 AND anio_cv = $3
-           AND UPPER(estado_venta) NOT LIKE '%NOTA DE CR%' AND UPPER(estado_venta) NOT LIKE '%INCAUTAC%'
            AND UPPER(estado_venta) NOT LIKE '%ANULAD%'), 0)
      - COALESCE((SELECT SUM(monto_consolidado) FROM ventas
          WHERE sede ILIKE '%' || $1 || '%' AND mes_af = $2 AND anio_af = $3
@@ -1536,7 +1535,8 @@ app.get('/ventas-sedes/sueldo', async (req, res) => {
       [vendedor, mes, anio]);
     // Canal del CAP (para el Bono Campañero). CAMPAÑA* → campañero; RECP* → receptivo.
     const cap = await pgPool.query(
-      `SELECT canal FROM cap_asesores WHERE UPPER(TRIM(vendedor)) = UPPER(TRIM($1)) LIMIT 1`, [vendedor]);
+      `SELECT canal FROM cap_asesores WHERE UPPER(TRIM(vendedor)) = UPPER(TRIM($1))
+       ORDER BY (UPPER(TRIM(estado)) = 'ACTIVO') DESC NULLS LAST, id DESC LIMIT 1`, [vendedor]);
 
     const ventaSinIGV = +mg.rows[0].k;
     const melamina = (+mg.rows[0].mel) * IGV;   // con IGV
@@ -1590,8 +1590,9 @@ app.get('/ventas-sedes/sueldo', async (req, res) => {
       `SELECT COUNT(*)::int c FROM ventas
        WHERE UPPER(TRIM(vendedor)) = UPPER(TRIM($1)) AND mes_cv = $2 AND anio_cv = $3 AND ${sedeEsVenta('sede')}
          AND UPPER(estado_tipo_producto) LIKE '%MOTO%' AND UPPER(entidad) LIKE '%GLOBAL GO%'
-         AND UPPER(estado_venta) NOT LIKE '%NOTA DE CR%' AND UPPER(estado_venta) NOT LIKE '%INCAUTAC%'`,
-      [vendedor, mes, anio]);
+         AND NOT ((UPPER(estado_venta) LIKE '%NOTA DE CR%' OR UPPER(estado_venta) LIKE '%INCAUTAC%')
+                  AND (COALESCE(mes_af, 0) = 0 OR COALESCE(anio_af, 0) = 0 OR (mes_af = mes_cv AND anio_af = anio_cv)))`,
+      [vendedor, mes, anio]);   // anulada en un mes posterior: la moto ya se pagó en su mes
     const motosGlobal = mgo.rows[0].c;
     const tarifaMoto = motosGlobal >= 5 ? 125 : 100;
     const pagoMotosGlobal = motosGlobal * tarifaMoto;
@@ -3786,7 +3787,8 @@ app.get('/ventas-linea-asesor', async (req, res) => {
 });
 
 // Metas editables por sede (cuadros General y Motos del módulo Avance de Metas).
-// clave: 'general:<sedeNorm>' | 'motos:<sedeNorm>'.
+// clave: '<YYYY-MM>:general:<sedeNorm>', '<YYYY-MM>:motos:<sedeNorm>'… (cada mes la suya). Las
+// antiguas, sin mes, siguen valiendo de base para los meses en que no se puso otra.
 let metasAvanceLista = false;
 async function ensureMetasAvanceSchema() {
   if (!pgPool || metasAvanceLista) return;
@@ -3833,6 +3835,7 @@ app.put('/metas-avance', async (req, res) => {
 // módulo; aquí solo se guarda la base y, una vez calculado el resultado de un mes
 // que ya quedó en el pasado, se CONGELA (snapshot) para que una Nota de Crédito o
 // incautación posterior no le cambie el número a un mes que ya cerró.
+const DIA_CONGELAR = 6;   // mismo valor en concrecion-cartera.component.ts
 let carteraMensualLista = false;
 async function ensureCarteraMensualSchema() {
   if (!pgPool || carteraMensualLista) return;
@@ -3953,6 +3956,12 @@ app.post('/cartera-mensual/snapshot', async (req, res) => {
   const mes = parseInt(req.body?.mes, 10);
   const filas = Array.isArray(req.body?.filas) ? req.body.filas : [];
   if (!anio || !mes) return res.status(400).json({ success: false, message: 'Faltan anio/mes.' });
+  // Las últimas ventas del mes se cargan los primeros días del siguiente: congelar antes (o sin
+  // ventas) dejaría el mes incompleto para siempre.
+  if (Date.now() - 5 * 3600 * 1000 < Date.UTC(anio, mes, DIA_CONGELAR)) {
+    return res.status(409).json({ success: false, message: `El mes se congela desde el día ${DIA_CONGELAR} del mes siguiente.` });
+  }
+  if (!filas.some(f => toInt(f.vendidos) > 0)) return res.status(409).json({ success: false, message: 'Sin ventas: el mes no se congela.' });
   try {
     await ensureCarteraMensualSchema();
     for (const f of filas) {
