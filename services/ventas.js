@@ -447,8 +447,11 @@ app.get('/ventas', async (req, res) => {
       params.push(mes);  const pm = params.length;
       cond.push(`((anio_cv = $${pa} AND mes_cv = $${pm}) OR (anio_af = $${pa} AND mes_af = $${pm}))`);
     } else if (anio) {
+      // Igual que con mes: las ventas del año Y las NC/incautaciones afectadas en el año. Sin
+      // esto, una venta de diciembre anulada en enero no restaba en enero (se perdía al
+      // cambiar de año). Quien lo consume filtra por fecha de venta / de afectación.
       params.push(anio);
-      cond.push(`anio_cv = $${params.length}`);
+      cond.push(`(anio_cv = $${params.length} OR anio_af = $${params.length})`);
     }
     if (req.query.sede) { params.push(`%${String(req.query.sede)}%`); cond.push(`sede ILIKE $${params.length}`); }
     // Filtro por CLAVES de sede normalizadas (Ventas Sedes: usuarios con sede fija piden
@@ -468,11 +471,16 @@ app.get('/ventas', async (req, res) => {
       ? `codigo_cv, sede, vendedor, entidad, estado_venta, estado_tipo_producto, tipo_credito, productos, cliente_venta,
          doc_identidad, monto_consolidado, cuota_inicial, cuotas, anio_cv, mes_cv, dia_cv, anio_af, mes_af, dia_af, atrib_fuente_sede`
       : '*';
-    const key = `ventas|${lite ? 'lite' : ''}|${anio}|${mes}|${req.query.sede || ''}|${req.query.sedekeys || ''}|${req.query.vendedor || ''}`;
-    const rows = await cached(key, req.query.fresh, async () =>
-      (await pgPool.query(
+    // ?refact=1 (y siempre en Mi Panel, que pide un vendedor): marca `es_refacturacion` para
+    // contar operaciones/motos al cierre del mes sin pagar dos veces la re-venta.
+    const conRefact = !!req.query.vendedor || String(req.query.refact || '') === '1';
+    const key = `ventas|${lite ? 'lite' : ''}|${conRefact ? 'refact' : ''}|${anio}|${mes}|${req.query.sede || ''}|${req.query.sedekeys || ''}|${req.query.vendedor || ''}`;
+    const rows = await cached(key, req.query.fresh, async () => {
+      const filas = (await pgPool.query(
         `SELECT ${cols} FROM ventas ${where} ORDER BY fecha_cv DESC NULLS LAST, codigo_cv DESC`, params
-      )).rows);
+      )).rows;
+      return conRefact ? marcarRefacturaciones(filas) : filas;
+    });
     res.json(rows);
   } catch (error) {
     console.error('❌ Error en GET /ventas:', error);
@@ -860,7 +868,10 @@ function registrarCanal(canal, ruta) {
         : `SELECT * FROM ${c.tabla} ${where} ORDER BY fecha_cv DESC NULLS LAST, codigo_cv DESC`;
 
       const key = `${ruta}|${req.query.anio || ''}|${req.query.mes || ''}|${req.query.sede || ''}|${req.query.vendedor || ''}`;
-      const rows = await cached(key, req.query.fresh, async () => (await pgPool.query(sql, params)).rows);
+      const rows = await cached(key, req.query.fresh, async () => {
+        const filas = (await pgPool.query(sql, params)).rows;
+        return j ? marcarRefacturaciones(filas) : filas;   // Realzza: ver marcarRefacturaciones
+      });
       res.json(rows);
     } catch (error) {
       console.error(`❌ Error en GET /${ruta}:`, error);
@@ -1252,7 +1263,7 @@ app.get('/ventas-realzza/por-cc', async (req, res) => {
       ${ATRIB_FROM_RZ}
       WHERE ${cond.join(' AND ')}
       ORDER BY v.fecha_cv DESC NULLS LAST`, params);
-    res.json(rows);
+    res.json(await marcarRefacturaciones(rows));
   } catch (e) { console.error('❌ GET /ventas-realzza/por-cc:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
 });
 
@@ -3325,6 +3336,23 @@ const REFACT_CTE = `${NC_ORIG_CTE('$1')},
         UNION
         SELECT p.codigo_cv FROM per p ${REFACT_JOIN('p')}
       )`;
+
+// Agrega `es_refacturacion` a filas de ventas ya leídas (por codigo_cv), con la MISMA regla
+// que el Reporte Global: re-venta tras una NC de un mes anterior, también si cruza de año.
+async function marcarRefacturaciones(filas) {
+  const codigos = [...new Set(filas.map(f => f.codigo_cv).filter(Boolean))];
+  if (!codigos.length) return filas;
+  const { rows } = await pgPool.query(`
+    WITH ${NC_ORIG_CTE('2024')},
+    per AS MATERIALIZED (
+      SELECT codigo_cv, fecha_cv, regexp_replace(COALESCE(doc_identidad,''), '\\D', '', 'g') AS dni,
+             (UPPER(COALESCE(estado_tipo_producto,'')) LIKE '%MOTO%') AS es_moto
+      FROM ventas WHERE codigo_cv = ANY($1)
+    )
+    SELECT DISTINCT p.codigo_cv FROM per p ${REFACT_JOIN('p')}`, [codigos]);
+  const refact = new Set(rows.map(x => x.codigo_cv));
+  return filas.map(f => ({ ...f, es_refacturacion: refact.has(f.codigo_cv) }));
+}
 
 app.get('/reporte-global', async (req, res) => {
   res.set('Cache-Control', 'no-store');
