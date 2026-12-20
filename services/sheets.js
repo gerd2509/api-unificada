@@ -2350,9 +2350,11 @@ function condDeControles(q, params, cond) {
   if (!ok(q.ctrlDesde) || !ok(q.ctrlHasta)) return false;
   params.push(`${q.ctrlDesde} 00:00:00`); const a = params.length;
   params.push(`${q.ctrlHasta} 23:59:59`); const b = params.length;
+  // Con y sin el cero inicial: hay controles guardados con el DNI en 7 dígitos (01234567 → 1234567).
   cond.push(`regexp_replace(dni_cliente, '\\D', '', 'g') IN (
-    SELECT regexp_replace(dni_cliente, '\\D', '', 'g') FROM control_supervisor
-    WHERE marca_temporal >= $${a} AND marca_temporal <= $${b} AND COALESCE(dni_cliente, '') <> '')`);
+    SELECT unnest(ARRAY[d, ltrim(d, '0'), lpad(ltrim(d, '0'), GREATEST(8, length(ltrim(d, '0'))), '0')])
+    FROM (SELECT DISTINCT regexp_replace(dni_cliente, '\\D', '', 'g') AS d FROM control_supervisor
+      WHERE marca_temporal >= $${a} AND marca_temporal <= $${b}) c WHERE ltrim(d, '0') <> '')`);
   return true;
 }
 
