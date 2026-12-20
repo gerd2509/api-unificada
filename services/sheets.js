@@ -9,7 +9,7 @@ const bcrypt = require('bcryptjs');
 
 const crypto = require('crypto');
 const {
-  aplicarSeguridad, limiteLogin, limiteRecuperar, limiteMarca, firmarToken, crearRequireAuth, aplicarReglas, esAdmin,
+  aplicarSeguridad, leerCuerpo, limiteLogin, limiteRecuperar, limiteMarca, firmarToken, crearRequireAuth, aplicarReglas, esAdmin,
   invalidarSesiones, cuentaBloqueada, registrarFallo, limpiarFallos,
 } = require('./_security');
 const { aplicarAlcance, registroPropio, filaPropia } = require('./_alcance');
@@ -19,8 +19,6 @@ const PORT = process.env.PORT || 3000;
 
 app.use(compression());   // gzip: comprime las respuestas JSON (5-10× menos bytes)
 aplicarSeguridad(app);    // trust proxy + helmet + CORS restringido + rate limit general
-// Límite alto porque el control del supervisor puede traer fotos en base64.
-app.use(express.json({ limit: '20mb' }));
 // Únicas rutas públicas de este servicio: login, branding pre-login y cambio de
 // clave (esta última valida la clave ACTUAL adentro, no necesita token aparte).
 app.use(crearRequireAuth([
@@ -30,6 +28,7 @@ app.use(crearRequireAuth([
   { metodo: 'POST', ruta: '/auth/recuperar' },            // "olvidé mi contraseña": deja la solicitud
   { metodo: 'POST', ruta: '/auth/recuperar/cambiar' },    // usa el código que entrega el administrador
 ]));
+app.use(leerCuerpo('20mb'));
 // Quién puede hacer qué (validado aquí, no en el navegador).
 aplicarReglas(app, [
   { rutas: ['/usuarios/bulk-cap', '/usuarios/recuperaciones'], nivel: 'admin', metodos: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'] },

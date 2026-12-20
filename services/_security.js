@@ -4,6 +4,7 @@
 // así que cada una necesita aplicar esto por separado — los settings de Express
 // (como trust proxy) NO se heredan entre una app padre y una app montada.
 // ─────────────────────────────────────────────────────────────────────────────
+const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
@@ -106,7 +107,7 @@ function registrarFallo(usuario, ip) {
 function limpiarFallos(usuario, ip) { for (const [k] of clavesFallo(usuario, ip)) fallosLogin.delete(k); }
 
 /** Aplica trust proxy + helmet + CORS + límite general. Llamar justo después de
- *  crear la app, ANTES de express.json() y de las rutas. */
+ *  crear la app, ANTES de crearRequireAuth, leerCuerpo y las rutas. */
 function aplicarSeguridad(app) {
   // Render sirve *.onrender.com detrás de Cloudflare — la cadena real es
   // cliente → Cloudflare → proxy de Render → esta app, 2 saltos antes de
@@ -181,6 +182,7 @@ async function usuarioVigente(usuario) {
       sedes: Array.isArray(r.sedes) && r.sedes.length ? r.sedes : (r.sede ? [r.sede] : []),
       vendedor: r.vendedor || '', canal: r.canal || '',
       modulos: Array.isArray(r.modulos) ? r.modulos : null,
+      debeCambiar: !!r.debe_cambiar_password,
       claveDesde: r.password_cambiada_en ? Math.floor(new Date(r.password_cambiada_en).getTime() / 1000) : 0,
     } : null;
     sesiones.set(k, { t: Date.now(), u });
@@ -248,7 +250,10 @@ function crearRequireAuth(rutasPublicas = []) {
       }
       // Dado de baja, o token anterior al último cambio de contraseña.
       if (!vigente || (datos.iat || 0) < vigente.claveDesde) return invalida();
-      const { claveDesde, ...actual } = vigente;
+      // Clave inicial sin cambiar: no se entra a nada hasta cambiarla. Es 401 para que la web cierre
+      // la sesión; al volver a ingresar, el login pide la clave nueva (esa ruta es pública).
+      if (vigente.debeCambiar) return res.status(401).json({ success: false, message: 'Primero cambia tu contraseña inicial. Vuelve a iniciar sesión.' });
+      const { claveDesde, debeCambiar, ...actual } = vigente;
       datos = { ...datos, ...actual, modulosEfectivos };
     }
     req.usuario = datos;
@@ -256,7 +261,34 @@ function crearRequireAuth(rutasPublicas = []) {
   };
 }
 
+/** Lee el cuerpo JSON. Va DESPUÉS de crearRequireAuth: sin sesión (rutas públicas del login) solo
+ *  se aceptan 20 KB, para que nadie de fuera llene la memoria con envíos grandes. */
+function leerCuerpo(limite) {
+  const conSesion = express.json({ limit: limite });
+  const publico = express.json({ limit: '20kb' });
+  return (req, res, next) => (req.usuario ? conSesion : publico)(req, res, (e) => {
+    if (!e) return next();
+    const grande = e.type === 'entity.too.large';
+    res.status(grande ? 413 : 400).json({ success: false, message: grande ? 'El envío es demasiado grande.' : 'La solicitud no es válida.' });
+  });
+}
+
+// ── Fotos en Storage. La ruta se arma con la clave maestra de Supabase: solo se aceptan las que
+// genera el propio servidor ("123/0.jpg", "auditoria-kommo/45/0-1700000000000.jpg"), nunca "../". ──
+const esFotoNueva = (v) => typeof v === 'string' && /^data:image\/\w+;base64,/.test(v);
+const esRutaFoto = (v) => typeof v === 'string' && /^(?:auditoria-kommo\/)?\d+\/[\w-]+\.\w+$/.test(v);
+
+/** Dirección de avisos push: solo los servicios de los navegadores (Chrome/Edge/Android, Firefox, Safari). */
+function esDestinoPush(v) {
+  try {
+    const u = new URL(String(v));
+    return u.protocol === 'https:' && !u.port && !u.username && !u.password
+      && /^(?:fcm\.googleapis\.com|(?:[\w-]+\.)*push\.services\.mozilla\.com|(?:[\w-]+\.)*push\.apple\.com|(?:[\w-]+\.)+notify\.windows\.com)$/.test(u.hostname);
+  } catch { return false; }
+}
+
 module.exports = {
+  leerCuerpo, esFotoNueva, esRutaFoto, esDestinoPush,
   aplicarSeguridad, limiteLogin, limiteRecuperar, limiteMarca, firmarToken, firmarTokenServicio, crearRequireAuth,
   aplicarReglas, esAdmin, invalidarSesiones, cuentaBloqueada, registrarFallo, limpiarFallos,
 };

@@ -18,7 +18,7 @@ const multer = require('multer');
 const XLSX = require('xlsx');
 const { Pool } = require('pg');
 const { AsyncLocalStorage } = require('async_hooks');
-const { aplicarSeguridad, crearRequireAuth, aplicarReglas } = require('./_security');
+const { aplicarSeguridad, leerCuerpo, esFotoNueva, esRutaFoto, crearRequireAuth, aplicarReglas } = require('./_security');
 const { aplicarAlcance, filaPropia, cuerpoDeSuSede, carteraBD, compradoresBD, anioMes, normSede: claveSede, normDni } = require('./_alcance');
 
 const app = express();
@@ -26,8 +26,8 @@ const PORT = process.env.PORT || 4003;
 
 app.use(compression());   // gzip: comprime las respuestas JSON (5-10× menos bytes)
 aplicarSeguridad(app);    // trust proxy + helmet + CORS restringido + rate limit general
-app.use(express.json({ limit: '20mb' }));
 app.use(crearRequireAuth());   // todas las rutas de este servicio exigen sesión
+app.use(leerCuerpo('20mb'));
 // Quién puede escribir (validado aquí, no en el navegador). Ningún asesor carga ni edita ventas.
 aplicarReglas(app, [
   { rutas: ['/ventas/import', '/ventas-call/import', '/ventas-realzza/import', '/margen-ventas/import',
@@ -2723,7 +2723,7 @@ async function audkSubirFoto(dataUri, leadRowId, i) {
   return path;
 }
 async function audkUrlFirmada(v) {
-  if (typeof v !== 'string' || !v || v.startsWith('data:') || v.startsWith('http') || !audkStorageOn()) return v;
+  if (typeof v !== 'string' || !esRutaFoto(v) || !audkStorageOn()) return v;
   try {
     const r = await fetch(`${AUDK_SB_URL}/storage/v1/object/sign/${AUDK_BUCKET}/${v}`, {
       method: 'POST', headers: audkHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ expiresIn: 7200 }),
@@ -2873,6 +2873,10 @@ app.put('/leads-kommo-realzza/auditoria/leads/:id', async (req, res) => {
     const b = req.body || {};
     const resultado = ['bien', 'mejorar', 'pendiente'].includes(b.resultado) ? b.resultado : 'pendiente';
     const entrada = Array.isArray(b.fotos) ? b.fotos : [];
+    // Solo fotos nuevas o las que ya son de ESTE lead.
+    if (!entrada.every(f => esFotoNueva(f) || (esRutaFoto(f) && f.startsWith(`auditoria-kommo/${id}/`)))) {
+      return res.status(400).json({ success: false, message: 'Una de las fotos no es válida. Usa JPG o PNG.' });
+    }
     const fotos = await Promise.all(entrada.map((f, i) => audkStorageOn() ? audkSubirFoto(f, id, i) : f));
     const revisadoPor = (req.usuario && (req.usuario.nombre || req.usuario.usuario)) || '';
     const { rowCount } = await pgPool.query(

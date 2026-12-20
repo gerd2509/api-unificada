@@ -10,7 +10,7 @@ require('dotenv').config();
 const express = require('express');
 const compression = require('compression');
 const { Pool } = require('pg');
-const { aplicarSeguridad, crearRequireAuth, firmarTokenServicio, aplicarReglas } = require('./_security');
+const { aplicarSeguridad, leerCuerpo, esFotoNueva, esRutaFoto, esDestinoPush, crearRequireAuth, firmarTokenServicio, aplicarReglas } = require('./_security');
 const { aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede, cuerpoDeSuEquipo, tiendasDeJefatura } = require('./_alcance');
 const ruge = require('./_ruge');
 const panel = require('./_panel');
@@ -20,9 +20,8 @@ const PORT = process.env.PORT || 4004;
 
 app.use(compression());   // gzip: comprime las respuestas JSON (5-10× menos bytes)
 aplicarSeguridad(app);    // trust proxy + helmet + CORS restringido + rate limit general
-// Límite alto: el control del supervisor trae fotos en base64.
-app.use(express.json({ limit: '20mb' }));
 app.use(crearRequireAuth());   // todas las rutas de este servicio exigen sesión
+app.use(leerCuerpo('20mb'));   // límite alto: el control del supervisor trae fotos en base64
 // Quién puede hacer qué (validado aquí, no en el navegador). Los asesores registran; editar,
 // borrar, sincronizar y los módulos de supervisión son de jefatura o de quien tenga el módulo.
 aplicarReglas(app, [
@@ -189,7 +188,7 @@ async function subirFotos(arr, id) {
 }
 // Ruta del bucket → URL firmada temporal (2 h). data:/http se devuelven igual.
 async function urlFirmada(v) {
-  if (typeof v !== 'string' || !v || v.startsWith('data:') || v.startsWith('http') || !storageOn()) return v;
+  if (typeof v !== 'string' || !esRutaFoto(v) || !storageOn()) return v;
   try {
     const r = await fetch(`${SB_URL}/storage/v1/object/sign/${FOTOS_BUCKET}/${v}`, {
       method: 'POST', headers: sbHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ expiresIn: 7200 }),
@@ -772,6 +771,9 @@ app.post('/control-supervisor', async (req, res) => {
     }
   } else if (!b.dni_cliente || !b.estado_gestion) {
     return res.status(400).json({ success: false, message: 'Faltan campos obligatorios (dni, estado de gestión).' });
+  }
+  if (b.fotos != null && !(Array.isArray(b.fotos) && b.fotos.every(esFotoNueva))) {
+    return res.status(400).json({ success: false, message: 'Una de las fotos no es válida. Vuelve a adjuntarla.' });
   }
   try {
     await ensureControlSupervisorSchema();
@@ -2322,6 +2324,7 @@ const NOMBRE_TIENDA = { 'REALZZA': 'Chiclayo', 'REALZZA PIURA': 'Piura', 'REALZZ
 
 /** Manda un aviso a una suscripción; si el navegador la dio de baja (404/410), se borra. */
 async function enviarPush(sub, payload) {
+  if (!esDestinoPush(sub.endpoint)) return false;
   try {
     await webpush.sendNotification({ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
       JSON.stringify(payload), { TTL: 3600, urgency: 'high' });
@@ -2346,7 +2349,7 @@ app.post('/push/suscribir', async (req, res) => {
   try {
     await ensurePush();
     const sub = req.body?.subscription || req.body || {};
-    if (!sub.endpoint || !sub.keys?.p256dh || !sub.keys?.auth) return res.status(400).json({ success: false, message: 'Suscripción inválida.' });
+    if (!esDestinoPush(sub.endpoint) || !sub.keys?.p256dh || !sub.keys?.auth) return res.status(400).json({ success: false, message: 'Suscripción inválida.' });
     const u = req.usuario || {};
     await pgPool.query(`
       INSERT INTO push_suscripciones (endpoint, p256dh, auth, usuario, nombre, rol, tiendas, user_agent)

@@ -11,7 +11,7 @@ const express = require('express');
 const compression = require('compression');
 const multer = require('multer');
 const { Pool } = require('pg');
-const { aplicarSeguridad, crearRequireAuth, aplicarReglas } = require('./_security');
+const { aplicarSeguridad, leerCuerpo, crearRequireAuth, aplicarReglas } = require('./_security');
 const { aplicarAlcance, forzar } = require('./_alcance');
 
 const app = express();
@@ -19,8 +19,8 @@ const PORT = process.env.PORT || 4005;
 
 app.use(compression());
 aplicarSeguridad(app);    // trust proxy + helmet + CORS restringido + rate limit general
-app.use(express.json({ limit: '2mb' }));
 app.use(crearRequireAuth());   // todas las rutas de este servicio exigen sesión
+app.use(leerCuerpo('2mb'));
 // /admin: contenido y preguntas CON sus respuestas correctas → también se protege la lectura.
 aplicarReglas(app, [
   { rutas: ['/admin'], nivel: 'admin', metodos: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'], modulos: ['aula-virtual-admin'] },
