@@ -11,8 +11,9 @@ const express = require('express');
 const compression = require('compression');
 const { Pool } = require('pg');
 const { aplicarSeguridad, crearRequireAuth, firmarTokenServicio, aplicarReglas } = require('./_security');
-const { aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede, cuerpoDeSuEquipo } = require('./_alcance');
+const { aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede, cuerpoDeSuEquipo, tiendasDeJefatura } = require('./_alcance');
 const ruge = require('./_ruge');
+const panel = require('./_panel');
 
 const app = express();
 const PORT = process.env.PORT || 4004;
@@ -63,6 +64,9 @@ aplicarAlcance(app, [
   { ruta: '/control-supervisor', modulos: MODS_SUPERVISOR, asesor: 'asesor', cap: true },
   // La Plantilla de Cierre se abre desde el Cronograma, que ve toda la jefatura Realzza.
   { ruta: ['/cierre-diario', '/cierre-diario/sugerido'], modulos: ['cierre-diario-realzza'], jefaturaRz: true, tienda: 'tienda', libre: true },
+  // Panel de supervisión: lo abre toda la jefatura Realzza (sin asignar módulo); solo sus tiendas.
+  { ruta: ['/panel-supervisor', '/panel-supervisor/agendamientos'], modulos: ['panel-supervisor'], jefaturaRz: true, tiendaCap: true,
+    forma: (d, ctx) => ({ ...d, tiendas: ctx.propio ? [] : d.tiendas.filter(t => ctx.global || ctx.sedeOk(t.tienda, true)) }) },
   { ruta: '/eval-soporte', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
   { ruta: '/ruge/evaluaciones', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
   { ruta: '/ruge/supervisores', modulos: ['evaluacion-vendedor'], tiendaCap: true,
@@ -1260,6 +1264,8 @@ app.post('/cronograma/marcas', async (req, res) => {
   const fecha = String(req.body?.fecha || '').slice(0, 10);
   const marcas = Array.isArray(req.body?.marcas) ? req.body.marcas.slice(0, 60) : [];
   if (!usuario || !/^\d{4}-\d{2}-\d{2}$/.test(fecha) || !marcas.length) return res.status(400).json({ success: false, message: 'Solicitud inválida.' });
+  // Solo el día en curso: una pantalla abierta desde ayer no debe cambiar los reportes de ayer.
+  if (fecha !== ahoraLima().ts.slice(0, 10)) return res.status(409).json({ success: false, message: 'Ese día ya cerró. Actualiza la página.' });
   try {
     for (const m of marcas) {
       const corte = String(m.corte || '').slice(0, 20);
@@ -1961,49 +1967,44 @@ const maHora = (v) => {
   if (h < 8) h += 12;   // "03:30" sin a. m./p. m. = 3:30 de la tarde (nadie agenda de madrugada)
   return h < 24 ? `${String(h).padStart(2, '0')}:${m[2]}` : '';
 };
-app.get('/mis-agendamientos', async (req, res) => {
-  res.set('Cache-Control', 'no-store');
-  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
-  const admin = String(req.usuario?.rol || '').trim().toLowerCase() === 'admin';
-  const asesor = admin && req.query.asesor ? String(req.query.asesor).toUpperCase().trim() : vendedorDeSesion(req);
-  const ahora = ahoraLima().ts, hoy = ahora.slice(0, 10);
-  if (!asesor) return res.json({ hoy, rows: [] });
-  try {
+/** Pendientes de uno o varios asesores (nombres en mayúsculas). */
+async function agendamientosPendientes(asesores) {
+    const hoy = ahoraLima().ts.slice(0, 10);
     await ensureGestionKommoSchema();
     const TS = `to_char(marca_temporal, 'YYYY-MM-DD HH24:MI:SS') AS ts`;
     const desde = new Date(Date.parse(`${hoy}T00:00:00Z`) - MA_DIAS * 86400000).toISOString().slice(0, 10);
     const ag = (await pgPool.query(`
-      SELECT 'REALZZA' AS ambito, 'GESTIÓN' AS fuente, id, ${TS}, dni_cliente, celular_gestionado, NULL AS nombre_cliente,
+      SELECT UPPER(TRIM(asesor_realzza)) AS asesor, 'REALZZA' AS ambito, 'GESTIÓN' AS fuente, id, ${TS}, dni_cliente, celular_gestionado, NULL AS nombre_cliente,
              producto_interes, motivo_agendamiento, fecha_interes_agendamiento AS fecha, hora_interes_agendamiento AS hora,
              comentario_agendamiento AS comentario, jsonb_build_object('tipo_base', tipo_base) AS previo
         FROM gestion_realzza
-       WHERE UPPER(TRIM(asesor_realzza)) = $1 AND UPPER(TRIM(motivo_interes)) = $2 AND marca_temporal >= $3::date
+       WHERE UPPER(TRIM(asesor_realzza)) = ANY($1) AND UPPER(TRIM(motivo_interes)) = $2 AND marca_temporal >= $3::date
       UNION ALL
-      SELECT 'CALL', 'GESTIÓN', id, ${TS}, dni_cliente, celular_gestionado, NULL,
+      SELECT UPPER(TRIM(asesor_contact)), 'CALL', 'GESTIÓN', id, ${TS}, dni_cliente, celular_gestionado, NULL,
              producto_interes, motivo_agendamiento, fecha_interes_agendamiento, hora_interes_agendamiento, comentario_agendamiento,
              jsonb_build_object('sede', sede, 'kommo', kommo, 'tipo_cliente', tipo_cliente)
         FROM gestion_call
-       WHERE UPPER(TRIM(asesor_contact)) = $1 AND UPPER(TRIM(motivo_interes)) = $2 AND marca_temporal >= $3::date
+       WHERE UPPER(TRIM(asesor_contact)) = ANY($1) AND UPPER(TRIM(motivo_interes)) = $2 AND marca_temporal >= $3::date
       UNION ALL
-      SELECT CASE WHEN UPPER(canal) = 'REALZZA' THEN 'REALZZA' ELSE 'CALL' END,
+      SELECT UPPER(TRIM(asesor)), CASE WHEN UPPER(canal) = 'REALZZA' THEN 'REALZZA' ELSE 'CALL' END,
              CASE WHEN UPPER(TRIM(market_place)) IN ('SI', 'SÍ') THEN 'MARKET PLACE' ELSE 'KOMMO' END, id, ${TS},
              dni_cliente, celular_gestionado, nombre_cliente, producto_interes, motivo_agendamiento,
              fecha_interes_agend, hora_interes_agend, comentario_agend,
              jsonb_build_object('sede', sede, 'tipo_cliente', tipo_cliente, 'market_place', market_place,
                'mk_presupuesto', mk_presupuesto, 'fecha_lead_asignado', fecha_lead_asignado)
         FROM gestion_kommo
-       WHERE UPPER(TRIM(asesor)) = $1 AND UPPER(TRIM(motivo_interes)) = $2 AND marca_temporal >= $3::date
-      ORDER BY ts DESC`, [asesor, MA_AGENDAR, desde])).rows;
+       WHERE UPPER(TRIM(asesor)) = ANY($1) AND UPPER(TRIM(motivo_interes)) = $2 AND marca_temporal >= $3::date
+      ORDER BY ts DESC`, [asesores, MA_AGENDAR, desde])).rows;
 
-    // Un cliente = un pendiente: vale su agendamiento más reciente.
+    // Un cliente = un pendiente por asesor: vale su agendamiento más reciente.
     const vistos = new Set(), lista = [];
     for (const r of ag) {
       const dni = maDni(r.dni_cliente), cel = maCel(r.celular_gestionado);
-      const claves = [dni && `d${dni}`, cel && `c${cel}`].filter(Boolean);
+      const claves = [dni && `${r.asesor}|d${dni}`, cel && `${r.asesor}|c${cel}`].filter(Boolean);
       if (!claves.length || !claves.some(k => vistos.has(k))) lista.push({ ...r, dni, cel });
       claves.forEach(k => vistos.add(k));
     }
-    if (!lista.length) return res.json({ hoy, rows: [] });
+    if (!lista.length) return { hoy, rows: [] };
 
     const dnis = [...new Set(lista.map(r => r.dni).filter(Boolean))], cels = [...new Set(lista.map(r => r.cel).filter(Boolean))];
     const primero = lista.reduce((m, r) => (r.ts < m ? r.ts : m), lista[0].ts);
@@ -2037,12 +2038,12 @@ app.get('/mis-agendamientos', async (req, res) => {
       if (r.dni && (compra.get(r.dni) || '') >= r.ts.slice(0, 10)) return false;   // ya compró
       const pactado = `${maFecha(r.fecha) || r.ts.slice(0, 10)} ${maHora(r.hora) || '23:59'}:00`;
       return ![...(porCliente.get(`d${r.dni}`) || []), ...(porCliente.get(`c${r.cel}`) || [])].some(g =>
-        g.ts > r.ts && (!g.ambito || g.ambito === r.ambito || g.asesor === asesor) &&
+        g.ts > r.ts && (!g.ambito || g.ambito === r.ambito || g.asesor === r.asesor) &&
         (g.ts.slice(0, 10) !== r.ts.slice(0, 10) || ms(g.ts) - ms(r.ts) >= 3600000 || g.ts >= pactado));
     }).map(r => {
       const fecha = maFecha(r.fecha) || r.ts.slice(0, 10);
       return {
-        id: `${r.ambito}-${r.fuente}-${r.id}`, fuente: r.fuente, dni: r.dni, celular: r.cel,
+        id: `${r.ambito}-${r.fuente}-${r.id}`, asesor: r.asesor, fuente: r.fuente, dni: r.dni, celular: r.cel,
         cliente: (r.nombre_cliente || '').trim() || nombreDe.get(r.dni) || '', producto: r.producto_interes || '',
         motivo: r.motivo_agendamiento || '', comentario: (r.comentario || '').trim(),
         fecha, hora: maHora(r.hora), sinFecha: !maFecha(r.fecha), agendado: r.ts.slice(0, 16),
@@ -2050,7 +2051,16 @@ app.get('/mis-agendamientos', async (req, res) => {
         previo: r.previo,
       };
     });
-    res.json({ hoy, rows });
+    return { hoy, rows };
+}
+app.get('/mis-agendamientos', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const admin = String(req.usuario?.rol || '').trim().toLowerCase() === 'admin';
+  const asesor = admin && req.query.asesor ? String(req.query.asesor).toUpperCase().trim() : vendedorDeSesion(req);
+  if (!asesor) return res.json({ hoy: ahoraLima().ts.slice(0, 10), rows: [] });
+  try {
+    res.json(await agendamientosPendientes([asesor]));
   } catch (e) {
     console.error('❌ GET /mis-agendamientos:', e);
     res.status(500).json({ success: false, message: 'No se pudieron obtener tus agendamientos.' });
@@ -2668,7 +2678,7 @@ async function fotoEquipoSemana() {
     ON CONFLICT (semana, vendedor) DO UPDATE SET tienda = EXCLUDED.tienda, supervisor = EXCLUDED.supervisor
       WHERE (ruge_equipo.tienda, ruge_equipo.supervisor) IS DISTINCT FROM (EXCLUDED.tienda, EXCLUDED.supervisor)`, [semana]);
 }
-async function cumplimientoSupervisores(anio, mes) {
+async function cumplimientoSupervisores(anio, mes, fuera = []) {
   await ensureRugeSupervision();
   await fotoEquipoSemana();
   const hoy = hoyLimaIso();
@@ -2680,7 +2690,8 @@ async function cumplimientoSupervisores(anio, mes) {
            to_char(creado_en AT TIME ZONE 'America/Lima', 'YYYY-MM-DD') AS creado, round((${RUGE_VARS.join(' + ')}) / 5.0, 2)::float AS nota
     FROM ruge_evaluaciones WHERE semana = ANY($1::date[])`);
   const exclusiones = await q(`SELECT id, to_char(semana,'YYYY-MM-DD') AS semana, vendedor, tienda, motivo, registrado_por FROM ruge_exclusiones WHERE semana = ANY($1::date[])`);
-  return ruge.cumplimiento({ anio, mes, hoy, equipo, notas, exclusiones });
+  const ok = (r) => !fuera.includes(evNombre(r.vendedor));
+  return ruge.cumplimiento({ anio, mes, hoy, equipo: equipo.filter(ok), notas: notas.filter(ok), exclusiones });
 }
 
 // GET /ruge/supervisores?anio=&mes=  → semanas del mes, por tienda, y resumen
@@ -2760,6 +2771,62 @@ async function revisarEvaluacionesSemana() {
 }
 setTimeout(revisarEvaluacionesSemana, 25000);
 setInterval(revisarEvaluacionesSemana, 60000);
+
+// ── Panel de supervisión (cálculo en _panel.js). Solo lectura. ────────────────────
+/** Jefaturas activas con tienda Realzza a cargo: de quién son los checks y las re-llamadas. */
+async function jefesRealzza() {
+  const { rows } = await pgPool.query(`SELECT usuario, nombre, vendedor, rol, canal, sede, sedes, modulos FROM usuarios
+    WHERE activo AND lower(rol) IN ('gerente', 'supervisor')`);
+  const out = [];
+  for (const u of rows) { const tiendas = await tiendasDeJefatura(u); if (tiendas.length) out.push({ usuario: u.usuario, nombre: u.nombre, tiendas }); }
+  return out;
+}
+/** Motos del mes por vendedor: el mismo cálculo de Evaluación de Vendedores (servicio de ventas). */
+async function motosDelMes(anio, mes) {
+  try {
+    const url = `${SHEETS_API_URL.replace(/\/sheets$/, '/ventas')}/ventas-realzza/motos-vendedor?anio=${anio}&mes=${mes}`;
+    const r = await fetch(url, { headers: { Authorization: `Bearer ${TOKEN_SERVICIO}` }, signal: AbortSignal.timeout(20000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return (await r.json()).rows.filter(x => x.anio === anio && x.mes === mes);
+  } catch (e) { console.warn('⚠️ Panel: motos no disponibles:', e.message); return null; }
+}
+
+// GET /panel-supervisor?anio=&mes=  → por tienda: hoy, semana en curso y cumplimiento del mes
+app.get('/panel-supervisor', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    const ahora = ahoraLima().ts;
+    const anio = parseInt(req.query.anio, 10) || +ahora.slice(0, 4), mes = parseInt(req.query.mes, 10) || +ahora.slice(5, 7);
+    if (mes < 1 || mes > 12 || anio < 2026 || anio > 2100) return res.status(400).json({ success: false, message: 'Mes inválido.' });
+    res.json(await panel.cargarPanel({
+      query: (sql, p) => pgPool.query(sql, p), jefes: jefesRealzza, cumplimiento: (a, m) => cumplimientoSupervisores(a, m, panel.FUERA_DEL_PANEL), motos: motosDelMes,
+      ahora, anio, mes, usuario: req.usuario?.usuario || '',
+    }));
+  } catch (e) { console.error('❌ GET /panel-supervisor', e); res.status(500).json({ success: false, message: 'No se pudo cargar el panel.' }); }
+});
+
+// GET /panel-supervisor/agendamientos → por tienda: los de hoy y los atrasados del mes en curso
+let agendaPanel = null;   // { t, promesa }: la comparten las jefaturas por 2 minutos
+app.get('/panel-supervisor/agendamientos', async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    if (!agendaPanel || Date.now() - agendaPanel.t > 120000) {
+      const promesa = (async () => {
+        const cap = (await pgPool.query(`SELECT UPPER(TRIM(vendedor)) AS asesor, sede FROM cap_asesores WHERE UPPER(TRIM(estado)) = 'ACTIVO' AND sede ILIKE 'REALZZA%'`)).rows;
+        const tiendaDe = new Map(cap.filter(a => !panel.FUERA_DEL_PANEL.includes(a.asesor)).map(a => [a.asesor, cdTienda(a.sede)]));
+        const { hoy, rows } = await agendamientosPendientes([...tiendaDe.keys()]);
+        const suyos = rows.filter(r => r.dias === 0 || (r.dias > 0 && r.fecha.slice(0, 7) === hoy.slice(0, 7)))
+          .map(({ previo, ...r }) => r).sort((a, b) => b.dias - a.dias || a.hora.localeCompare(b.hora));
+        return { hoy, tiendas: ruge.TIENDAS.map(tienda => ({ tienda, rows: suyos.filter(r => tiendaDe.get(r.asesor) === tienda) })) };
+      })();
+      agendaPanel = { t: Date.now(), promesa };
+      promesa.catch(() => { agendaPanel = null; });
+    }
+    res.json(await agendaPanel.promesa);
+  } catch (e) { console.error('❌ GET /panel-supervisor/agendamientos', e); res.status(500).json({ success: false, message: 'No se pudieron obtener los agendamientos.' }); }
+});
 
 // GET /eval-soporte?vendedor=&desde=&hasta=  → bitácora del supervisor
 app.get('/eval-soporte', async (req, res) => {

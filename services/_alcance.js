@@ -168,6 +168,14 @@ async function tiendasACargo(ctx) {
     .map(a => normSede(a.sede)))];
 }
 
+/** Tiendas Realzza de una jefatura (fila de `usuarios`): la de su sede o, con sede "todas", las del CAP. */
+async function tiendasDeJefatura(u) {
+  if (!esJefaturaRealzza(u, await modulosDe(u))) return [];
+  const ctx = alcanceDe({ usuario: u });
+  const tiendas = ctx.tiendas.length || !ctx.global ? ctx.tiendas : (await tiendasACargo(ctx)).map(tiendaDe);
+  return [...new Set(tiendas)];
+}
+
 const valores = (fila, cols) => (cols instanceof RegExp ? Object.keys(fila).filter(c => cols.test(c)) : [].concat(cols)).map(c => fila[c]);
 
 /** ¿Puede ver la fila? `r` = regla de la ruta, `base` = DNIs de su cartera (si aplica). */
@@ -336,6 +344,6 @@ const cuerpoDeSuEquipo = (campo, campoSede) => async (req, ctx) => {
 };
 
 module.exports = {
-  cuerpoDeSuEquipo, esJefaturaRealzza, usarPool, modulosDe, limpiarAlcance, alcanceDe, aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede,
+  cuerpoDeSuEquipo, tiendasDeJefatura, esJefaturaRealzza, usarPool, modulosDe, limpiarAlcance, alcanceDe, aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede,
   carteraBD, compradoresBD, anioMes, normSede, normNombre, normDni, forzar,
 };
