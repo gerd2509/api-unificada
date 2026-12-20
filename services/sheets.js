@@ -12,7 +12,7 @@ const {
   aplicarSeguridad, leerCuerpo, limiteLogin, limiteRecuperar, limiteMarca, firmarToken, crearRequireAuth, aplicarReglas, esAdmin,
   invalidarSesiones, cuentaBloqueada, registrarFallo, limpiarFallos,
 } = require('./_security');
-const { aplicarAlcance, registroPropio, filaPropia } = require('./_alcance');
+const { aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede } = require('./_alcance');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -53,6 +53,11 @@ aplicarAlcance(app, [
     forma: (d, ctx, filtrar) => (ctx.propio ? d.filter(x => x.usuario === ctx.usuario) : filtrar(d)) },
   { ruta: '/asistencia', metodo: 'POST', modulos: ['registro-asistencia'] },
   { ruta: ['/horarios/reglas', '/horarios/cambios'], modulos: ['horarios', 'cierre'], libre: true },
+  // Cambiar el horario: solo el de su propia sede.
+  { ruta: '/horarios/reglas', metodo: 'PUT', modulos: ['horarios'], antes: cuerpoDeSuSede('sede') },
+  { ruta: '/horarios/cambios', metodo: 'POST', modulos: ['horarios'], antes: cuerpoDeSuSede('sede') },
+  { ruta: '/horarios/cambios/:id', metodo: 'DELETE', modulos: ['horarios'],
+    antes: filaPropia('SELECT sede, asesor FROM horario_cambios WHERE id::text = ANY($1)') },
   { ruta: '/capacidad/:hoja', modulos: ['control-gestion-sede'], libre: true },
   { ruta: '/data/ferre', modulos: ['gestion-call-sedes', 'agendamientos-sedes'], asesor: /^ASESOR /, sedeEnColumna: /^ASESOR /, compartir: ['agendamientos-sedes'] },
   { ruta: ['/data/postventa', '/data/pv[a-z]+'], modulos: ['post-venta', 'gestion-post-venta'], libre: true },
@@ -603,20 +608,21 @@ app.post('/usuarios/recuperaciones/:id/rechazar', async (req, res) => {
   } catch (e) { console.error('❌ POST /usuarios/recuperaciones/:id/rechazar', e); res.status(500).json({ success: false, message: 'No se pudo rechazar la solicitud.' }); }
 });
 
-// GET /auth/marca?usuario=... — sede/rol/módulos del usuario (sin contraseña), para
-// personalizar el branding del login (incluye rol+modulos para detectar al jefe Realzza
-// general, sede 'todas', que no se reconoce solo por la sede).
+// GET /auth/marca?usuario=... — sede del usuario (sin contraseña), para personalizar la marca
+// del login. Es PÚBLICA: no dice el rol (salvo el del jefe Realzza general, sede 'todas', que no
+// se reconoce solo por la sede) y responde null igual para un administrador que para un usuario
+// que no existe, para no revelar qué cuenta administra el sistema.
 app.get('/auth/marca', limiteMarca, async (req, res) => {
   const usuario = (req.query.usuario || '').toString().trim();
-  if (!pgPool || !usuario) return res.json({});
+  if (!pgPool || !usuario) return res.json(null);
   try {
     await ensureUsuariosSchema();
     const { rows } = await pgPool.query('SELECT sede, rol, modulos FROM usuarios WHERE lower(usuario) = lower($1) LIMIT 1', [usuario]);
     const r = rows[0];
-    // Ruta pública: los módulos solo hacen falta para reconocer al jefe Realzza general.
-    const jefeGeneral = r && ['gerente', 'supervisor'].includes((r.rol || '').toLowerCase()) && (r.sede || '').toLowerCase() === 'todas';
-    res.json(r ? { sede: r.sede || '', rol: r.rol || '', modulos: jefeGeneral ? (r.modulos || []) : [] } : {});
-  } catch (e) { console.error('❌ /auth/marca:', e.message); res.json({}); }
+    if (!r || (r.rol || '').trim().toLowerCase() === 'admin') return res.json(null);
+    const jefeGeneral = ['gerente', 'supervisor'].includes((r.rol || '').toLowerCase()) && (r.sede || '').toLowerCase() === 'todas';
+    res.json(jefeGeneral ? { sede: r.sede, rol: r.rol, modulos: r.modulos || [] } : { sede: r.sede || '' });
+  } catch (e) { console.error('❌ /auth/marca:', e.message); res.json(null); }
 });
 
 // Registro de gestión (POST /gestion) → movido a gestion-service (:4004).

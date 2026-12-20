@@ -96,6 +96,7 @@ aplicarAlcance(app, [
     antes: filaPropia('SELECT tienda AS sede, vendedor AS asesor FROM eval_soporte WHERE id::text = ANY($1)', { rz: true, cap: true }) },
   { ruta: '/cartera-piso/:anio/:mes', metodo: 'PUT', modulos: ['tendencia-cartera', 'avance-cartera'], soloGlobal: true },
   { ruta: '/cartera-piso/:anio/:mes', metodo: 'DELETE', modulos: ['tendencia-cartera', 'avance-cartera'], soloGlobal: true },
+  { ruta: '/bonos-manuales', metodo: 'POST', modulos: ['pago-bonos'], soloGlobal: true },
   ...['PUT', 'DELETE'].flatMap(metodo => [
     { ruta: '/gestion/:id', metodo, modulos: ['gestion-sede'], antes: filaPropia('SELECT sede, asesor FROM gestion WHERE id::text = ANY($1)') },
     { ruta: '/call-sedes/:id', metodo, modulos: ['gestion-call-sedes'], antes: filaPropia('SELECT sede, asesor FROM gestion_call_sedes WHERE id::text = ANY($1)') },
@@ -1873,7 +1874,7 @@ app.post('/bonos-manuales', async (req, res) => {
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
       [String(b.asesor).trim(), String(b.canal).trim(), parseInt(b.anio, 10), parseInt(b.mes, 10),
        String(b.tipo).trim(), Number(b.monto) || 0, b.comentario ? String(b.comentario).trim() : null,
-       b.creado_por ? String(b.creado_por).trim() : null]);
+       req.usuario?.nombre || req.usuario?.usuario || null]);   // quién lo creó: sale de la sesión
     res.json({ success: true, id: rows[0].id });
   } catch (e) { console.error('❌ POST /bonos-manuales:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
 });
