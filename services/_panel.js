@@ -229,14 +229,14 @@ async function cargarPanel({ query, jefes, cumplimiento, motos, ahora, anio, mes
         calendario: dias,
         semanas: cumplMes.semanas.map(s => {
           const t = s.tiendas.find(x => x.tienda === tienda);
-          return { lunes: s.lunes, sabado: s.sabado, cerrada: s.cerrada, prueba: s.prueba, aTiempo: t.aTiempo, esperados: t.esperados, resultado: t.resultado };
+          return { lunes: s.lunes, sabado: s.sabado, dias: s.dias, cerrada: s.cerrada, prueba: s.prueba, aTiempo: t.aTiempo, esperados: t.esperados, resultado: t.resultado };
         }),
         motos: motosDe && motosTienda(tienda, equipo, claves),
       },
     };
   });
   return {
-    hoy, ayer, hora: ahora.slice(11, 16), anio, mes, lunes, sabado: ruge.sumarDias(lunes, 5),
+    hoy, ayer, hora: ahora.slice(11, 16), anio, mes, lunes, sabado: ruge.ultimoDia(lunes), diasSemana: ruge.diasSemana(lunes),
     prueba: lunes < ruge.SUPERVISION_DESDE, midiendo: lunes >= ruge.PRUEBA_DESDE, evaluacionesDesde: ruge.SUPERVISION_DESDE,
     metas: { ...METAS_GESTION, rellamadas: META_RELLAMADAS, motos: META_MOTOS, reportes: REPORTES_DIA }, tiendas,
   };

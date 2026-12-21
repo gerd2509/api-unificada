@@ -2731,7 +2731,7 @@ async function ensureRugeSupervision() {
 /** Actualiza la foto del equipo de la semana en curso (el domingo ya no se toca). */
 async function fotoEquipoSemana() {
   const hoy = hoyLimaIso(), semana = lunesIso(hoy);
-  if (hoy > ruge.sumarDias(semana, 5) || semana < ruge.PRUEBA_DESDE) return;
+  if (hoy > ruge.ultimoDia(semana) || semana < ruge.PRUEBA_DESDE) return;
   await ensureRugeSupervision();
   await pgPool.query(`
     WITH cap AS (
@@ -2801,8 +2801,8 @@ app.delete('/ruge/exclusiones/:id', async (req, res) => {
   } catch (e) { console.error('❌ DELETE /ruge/exclusiones', e); res.status(500).json({ success: false, message: 'No se pudo quitar.' }); }
 });
 
-/** Recordatorio del miércoles y del sábado (10:00) a quien tiene UNA tienda a cargo y le faltan asesores. */
-async function recordarEvaluaciones(hoy, dia) {
+/** Recordatorio del miércoles y del último día de la semana (sábado; domingo si hubo feriado), 10:00. */
+async function recordarEvaluaciones(hoy) {
   const jueves = ruge.sumarDias(lunesIso(hoy), 3);
   const { semanas } = await cumplimientoSupervisores(+jueves.slice(0, 4), +jueves.slice(5, 7));
   const s = semanas.find(x => x.lunes === lunesIso(hoy));
@@ -2818,7 +2818,7 @@ async function recordarEvaluaciones(hoy, dia) {
     const ts = s.tiendas.filter(t => suyas.includes(t.tienda));
     const faltan = ts.reduce((a, t) => a + t.faltan, 0), total = ts.reduce((a, t) => a + t.esperados, 0);
     if (!faltan) continue;
-    const body = `Te ${faltan === 1 ? 'falta 1 asesor' : `faltan ${faltan} asesores`} de ${total} por evaluar. ${dia === 6 ? 'Vence HOY a la medianoche.' : 'Vence el sábado.'}`;
+    const body = `Te ${faltan === 1 ? 'falta 1 asesor' : `faltan ${faltan} asesores`} de ${total} por evaluar. ${hoy === s.sabado ? 'Vence HOY a la medianoche.' : `Vence el ${new Date(`${s.sabado}T12:00:00Z`).getUTCDay() === 0 ? 'domingo' : 'sábado'}.`}`;
     if (await enviarPush(sub, { title: '🎯 Evaluación semanal de tu equipo', body, tag: 'ruge-semana', url: '/' })) n++;
   }
   return n;
@@ -2831,10 +2831,10 @@ async function revisarEvaluacionesSemana() {
     if (ultimaFotoEquipo !== hora) { await fotoEquipoSemana(); ultimaFotoEquipo = hora; }
     const dia = new Date(`${hoy}T12:00:00Z`).getUTCDay();
     const [hh, mm] = ts.slice(11, 16).split(':').map(Number);
-    if ((dia !== 3 && dia !== 6) || hh !== 10 || mm >= 5) return;
+    if ((dia !== 3 && hoy !== ruge.ultimoDia(lunesIso(hoy))) || hh !== 10 || mm >= 5) return;
     await ensurePush();
     if (!(await reclamarEnvio(hoy, 'ruge-semana'))) return;
-    const n = await recordarEvaluaciones(hoy, dia);
+    const n = await recordarEvaluaciones(hoy);
     await pgPool.query('UPDATE push_envios SET enviados = $3 WHERE fecha = $1 AND corte = $2', [hoy, 'ruge-semana', n]);
   } catch (e) { console.error('❌ revisarEvaluacionesSemana', e.message); }
 }

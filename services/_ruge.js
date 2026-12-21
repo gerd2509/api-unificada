@@ -1,6 +1,6 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // Cumplimiento de los supervisores: cada semana deben evaluar a TODO su equipo, de lunes a
-// sábado de ESA misma semana (no de la anterior). Solo cálculo, sin BD, para poder probarlo.
+// sábado de ESA misma semana (no de la anterior); si hay feriado, hasta el domingo. Solo cálculo, sin BD, para poder probarlo.
 //   · Vale la fecha en que se guardó por primera vez: corregir la nota después no la cambia.
 //   · 100 % = cumplió · 80 % o más = parcial · menos = no cumplió. Los 3 días son una guía.
 //   · No cuentan los asesores marcados como excluidos (vacaciones, descanso médico, ingreso reciente).
@@ -17,6 +17,19 @@ const sumarDias = (iso, n) => {
   return d.toISOString().slice(0, 10);
 };
 const lunesDe = (iso) => sumarDias(iso, -((new Date(`${iso}T12:00:00Z`).getUTCDay() + 6) % 7));
+/**
+ * Feriados que no se cuentan en la semana de evaluación. Si uno cae de lunes a sábado,
+ * ese día se quita y la semana se extiende hasta el domingo (sigue teniendo 6 días).
+ */
+const FERIADOS = ['2026-12-25', '2027-01-01'];
+/** Días que cuentan en la semana que empieza en `lunes` (lunes a sábado; con feriado, hasta el domingo). */
+function diasSemana(lunes) {
+  const dias = [0, 1, 2, 3, 4, 5].map(i => sumarDias(lunes, i)).filter(d => !FERIADOS.includes(d));
+  if (dias.length < 6) dias.push(sumarDias(lunes, 6));
+  return dias;
+}
+/** Último día para evaluar la semana: el sábado, o el domingo si la semana tiene feriado. */
+const ultimoDia = (lunes) => diasSemana(lunes).at(-1);
 const clave = (v) => String(v ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/\s+/g, ' ').trim();
 
 /** Lunes de las semanas del mes (la semana es del mes en que cae su jueves), ya empezadas. */
@@ -40,7 +53,7 @@ const resultadoDe = (aTiempo, esperados) =>
  */
 function cumplimiento({ anio, mes, hoy, equipo, notas, exclusiones }) {
   const semanas = semanasDelMes(anio, mes, hoy).map(lunes => {
-    const sabado = sumarDias(lunes, 5);
+    const sabado = ultimoDia(lunes);   // último día de la semana (domingo si hubo feriado)
     const cerrada = hoy > sabado;
     const tiendas = TIENDAS.map(tienda => {
       const gente = new Map();
@@ -74,7 +87,7 @@ function cumplimiento({ anio, mes, hoy, equipo, notas, exclusiones }) {
         asesores,
       };
     });
-    return { lunes, sabado, cerrada, prueba: lunes < SUPERVISION_DESDE, tiendas };
+    return { lunes, sabado, dias: diasSemana(lunes), cerrada, prueba: lunes < SUPERVISION_DESDE, tiendas };
   });
   // Resumen del mes: solo semanas cerradas que ya cuentan.
   const cerradas = semanas.filter(s => s.cerrada && !s.prueba);
@@ -99,4 +112,4 @@ const soloTiendas = (d, ok) => ({
   ...d, semanas: d.semanas.map(s => ({ ...s, tiendas: s.tiendas.filter(t => ok(t.tienda)) })), resumen: d.resumen.filter(t => ok(t.tienda)),
 });
 
-module.exports = { SUPERVISION_DESDE, PRUEBA_DESDE, MOTIVOS_EXCLUSION, TIENDAS, sumarDias, lunesDe, semanasDelMes, cumplimiento, soloTiendas };
+module.exports = { SUPERVISION_DESDE, PRUEBA_DESDE, MOTIVOS_EXCLUSION, TIENDAS, FERIADOS, sumarDias, lunesDe, diasSemana, ultimoDia, semanasDelMes, cumplimiento, soloTiendas };
