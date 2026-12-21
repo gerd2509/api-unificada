@@ -10,7 +10,7 @@ require('dotenv').config();
 const express = require('express');
 const compression = require('compression');
 const { Pool } = require('pg');
-const { aplicarSeguridad, leerCuerpo, esFotoNueva, esRutaFoto, esDestinoPush, crearRequireAuth, firmarTokenServicio, aplicarReglas } = require('./_security');
+const { aplicarSeguridad, leerCuerpo, esFotoNueva, esRutaFoto, esDestinoPush, crearRequireAuth, firmarTokenServicio, aplicarReglas, bloquearRegistroNocturno } = require('./_security');
 const { aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede, cuerpoDeSuEquipo, tiendasDeJefatura } = require('./_alcance');
 const ruge = require('./_ruge');
 const panel = require('./_panel');
@@ -41,6 +41,9 @@ aplicarReglas(app, [
     modulos: ['logistica-entregas', 'logistica-calendario', 'logistica-despacho', 'logistica-rutas'] },
   { rutas: ['/entregas'], nivel: 'jefatura', metodos: ['DELETE'], modulos: ['logistica-entregas'] },
 ]);
+// Tiendas Realzza: desde las 21:00 (Lima) no se registra gestión, KOMMO/market place, plantilla
+// de cierre, marcas del cronograma ni el registro del supervisor (ver _security.js).
+bloquearRegistroNocturno(app, ['/gestion', '/gestion-kommo', '/control-supervisor', '/cierre-diario', '/cronograma']);
 // Qué puede LEER cada uno (ver _alcance.js). Un endpoint nuevo que no esté aquí responde 403
 // a todos menos al administrador.
 const MODS_LOGISTICA = ['logistica-registrar', 'logistica-entregas', 'logistica-calendario', 'logistica-despacho', 'logistica-rutas', 'logistica-inventario'];

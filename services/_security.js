@@ -287,7 +287,39 @@ function esDestinoPush(v) {
   } catch { return false; }
 }
 
+// ── Cierre de registros a las 21:00 (hora de Lima) para las tiendas Realzza ──────────────
+// Asesores/vendedores y jefaturas cuya sede es SOLO de Realzza (realzzachiclayo, realzzapiura,
+// realzzalima) no pueden registrar ni editar desde las 21:00 hasta la medianoche: gestión,
+// KOMMO, market place, plantilla de cierre, marcas del cronograma y registro del supervisor.
+// El administrador, los usuarios de "todas" las sedes y los tokens de servicio no se bloquean.
+const HORA_CIERRE_REGISTRO = 21;
+function horaLima(fecha = new Date()) {
+  const h = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Lima', hour: '2-digit', hour12: false }).format(fecha);
+  return parseInt(h, 10) % 24;
+}
+const claveSede = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
+function esUsuarioTiendaRealzza(u) {
+  if (!u || u.servicio || String(u.rol || '').toLowerCase() === 'admin') return false;
+  const sedes = (Array.isArray(u.sedes) && u.sedes.length ? u.sedes : [u.sede]).map(claveSede).filter(Boolean);
+  return sedes.length > 0 && sedes.every(s => s.startsWith('realzza'));
+}
+function fueraDeHorarioRegistro(u, fecha = new Date()) {
+  return esUsuarioTiendaRealzza(u) && horaLima(fecha) >= HORA_CIERRE_REGISTRO;
+}
+const MSG_FUERA_DE_HORARIO = 'El registro cierra a las 9:00 p. m. Ya no es posible registrar hoy; podrás hacerlo de nuevo mañana.';
+/** Bloquea escrituras de registro fuera de horario. `rutas`: prefijos del servicio. Las
+ *  consultas por POST (match, sync) no se bloquean. Va DESPUÉS de crearRequireAuth. */
+function bloquearRegistroNocturno(app, rutas, metodos = ['POST', 'PUT', 'PATCH']) {
+  app.use(rutas, (req, res, next) => {
+    if (!metodos.includes(req.method) || /(^|\/)(match|lead-match|sync[\w-]*)(\/|$)/.test(req.path)) return next();
+    if (!fueraDeHorarioRegistro(req.usuario)) return next();
+    console.warn(`🌙 Registro fuera de horario: ${req.usuario?.usuario || '?'} ${req.method} ${req.baseUrl}${req.path}`);
+    res.status(403).json({ success: false, fueraDeHorario: true, message: MSG_FUERA_DE_HORARIO });
+  });
+}
+
 module.exports = {
+  bloquearRegistroNocturno, fueraDeHorarioRegistro, horaLima,
   leerCuerpo, esFotoNueva, esRutaFoto, esDestinoPush,
   aplicarSeguridad, limiteLogin, limiteRecuperar, limiteMarca, firmarToken, firmarTokenServicio, crearRequireAuth,
   aplicarReglas, esAdmin, invalidarSesiones, cuentaBloqueada, registrarFallo, limpiarFallos,

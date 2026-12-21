@@ -10,6 +10,7 @@ const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const {
   aplicarSeguridad, leerCuerpo, limiteLogin, limiteRecuperar, limiteMarca, firmarToken, crearRequireAuth, aplicarReglas, esAdmin,
+  bloquearRegistroNocturno,
   invalidarSesiones, cuentaBloqueada, registrarFallo, limpiarFallos,
 } = require('./_security');
 const { aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede } = require('./_alcance');
@@ -43,6 +44,8 @@ aplicarReglas(app, [
 // a todos menos al administrador.
 const DERIV_PROPIA = filaPropia(`SELECT sede, COALESCE(NULLIF(asesor_ferrenafe,''), asesor_lambayeque) AS asesor FROM gestion_sedes_deriv WHERE id::text = ANY($1)`);
 const MODS_LOGISTICA = ['logistica-registrar', 'logistica-entregas', 'logistica-calendario', 'logistica-despacho', 'logistica-rutas', 'logistica-inventario'];
+// Tiendas Realzza: gestión Realzza cerrada desde las 21:00 (Lima). Ver _security.js.
+bloquearRegistroNocturno(app, ['/gestion-realzza']);
 aplicarAlcance(app, [
   { ruta: ['/permisos', '/health'], modulos: ['*'], libre: true },
   { ruta: '/auth/cambiar-password', metodo: 'POST', modulos: ['*'] },
