@@ -2326,7 +2326,8 @@ app.get('/health', (_req, res) => res.json({
 // ─────────────────────────────────────────────────────────────────────────────
 const webpush = require('web-push');
 const PUSH_CORTES = [
-  { id: 'apertura', hora: '09:00', titulo: 'Apertura de tienda', cuerpo: '4 reportes: foto de apertura, CAP de tienda, reunión con el equipo / inventario y gestión de Kommo (chats/leads pendientes).' },
+  { id: 'apertura', hora: '09:00', titulo: 'Apertura de tienda', cuerpo: '4 reportes: foto de apertura, CAP de tienda, reunión con el equipo / inventario y gestión de Kommo (chats/leads pendientes).', tiendas: ['REALZZA', 'REALZZA PIURA'] },
+  { id: 'apertura-lima', hora: '10:00', titulo: 'Apertura de tienda', cuerpo: '4 reportes: foto de apertura, CAP de tienda, reunión con el equipo / inventario y gestión de Kommo (chats/leads pendientes).', tiendas: ['REALZZA LIMA'], aviso: 'apertura' },
   // Video de exhibición: Chiclayo y Piura a las 11:00, Lima a las 11:30 (solo a quien ve Lima).
   { id: 'h11', hora: '11:00', titulo: '11:00 a. m. · Video de exhibición', cuerpo: 'Envía el video de exhibición de la tienda (Chiclayo y Piura).', tiendas: ['REALZZA', 'REALZZA PIURA'] },
   { id: 'h11-lima', hora: '11:30', titulo: '11:30 a. m. · Video de exhibición', cuerpo: 'Envía el video de exhibición de la tienda (Lima).', tiendas: ['REALZZA LIMA'], aviso: 'h11' },
