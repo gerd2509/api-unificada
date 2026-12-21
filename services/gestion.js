@@ -250,6 +250,8 @@ async function ensureGestionSchema() {
   await pgPool.query(`ALTER TABLE gestion ADD COLUMN IF NOT EXISTS detalle_politica_fem TEXT`);
   await pgPool.query(`CREATE UNIQUE INDEX IF NOT EXISTS ux_gestion_hash ON gestion (hash_row) WHERE hash_row IS NOT NULL`);
   await pgPool.query(`CREATE INDEX IF NOT EXISTS ix_gestion_marca ON gestion (marca_temporal)`);
+  // Parcial (casi vacío): filas sin marca_temporal → MAX(creado_en) instantáneo en sync-sedes.
+  await pgPool.query(`CREATE INDEX IF NOT EXISTS ix_gestion_creado_sin_marca ON gestion (creado_en) WHERE marca_temporal IS NULL`);
   await pgPool.query(`CREATE INDEX IF NOT EXISTS ix_gestion_sede ON gestion (sede)`);
   // Índice por DÍA (marca_temporal::date) → el filtro por fecha de /gestion usa Index Scan
   // en vez de Seq Scan sobre las ~150k filas. (Ver GET /gestion.)
@@ -375,8 +377,12 @@ app.post('/gestion/sync-sedes', async (req, res) => {
     let hasta = req.query.hasta ? String(req.query.hasta) : null;
     if (!desde && !hasta && !req.query.full) {
       const { rows: r } = await pgPool.query(
-        `SELECT to_char((MAX(COALESCE(marca_temporal, creado_en AT TIME ZONE 'America/Lima'))::date - INTERVAL '7 days'), 'YYYY-MM-DD') AS d,
-                to_char(now() AT TIME ZONE 'America/Lima', 'YYYY-MM-DD') AS hoy FROM gestion`);
+        // = MAX(COALESCE(marca_temporal, creado_en)) pero con dos MAX que usan índice
+        // (ix_gestion_marca e ix_gestion_creado_sin_marca): antes recorría toda la tabla (1,3 s).
+        `SELECT to_char((GREATEST((SELECT MAX(marca_temporal) FROM gestion),
+                         (SELECT MAX(creado_en) AT TIME ZONE 'America/Lima' FROM gestion WHERE marca_temporal IS NULL)))::date
+                         - INTERVAL '7 days', 'YYYY-MM-DD') AS d,
+                to_char(now() AT TIME ZONE 'America/Lima', 'YYYY-MM-DD') AS hoy`);
       if (r[0].d) { desde = r[0].d; hasta = r[0].hoy; }   // BD vacía → sin rango = hoja completa (1ª migración)
     }
     const qs = [];

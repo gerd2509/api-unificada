@@ -156,6 +156,7 @@ async function ensureSchema() {
     CREATE INDEX IF NOT EXISTS ix_al_curso   ON aula_lecciones (curso_id);
     CREATE INDEX IF NOT EXISTS ix_ap_leccion ON aula_preguntas (leccion_id);
     CREATE INDEX IF NOT EXISTS ix_apr_vend   ON aula_progreso (vendedor);
+    CREATE INDEX IF NOT EXISTS ix_apr_leccion ON aula_progreso (leccion_id);
     CREATE INDEX IF NOT EXISTS ix_aa_vend    ON aula_actividad (vendedor);
   `);
   schemaListo = true;

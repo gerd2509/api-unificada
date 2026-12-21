@@ -179,6 +179,12 @@ async function ensurePerfIndexes() {
     // `(anio_cv,mes_cv) = X OR (anio_af,mes_af) = X`: con este índice el OR se resuelve
     // con dos índices (BitmapOr) en vez de un Seq Scan de toda la tabla.
     [`ix_ventas_anio_mes_af`, `ventas`, `(anio_af, mes_af)`],
+    // Índice PARCIAL de las ventas Realzza (~1,4 % de la tabla). `sede ILIKE '%REALZZA%'`
+    // no puede usar un índice normal → cada consulta Realzza (módulo, evolutivo, atribución,
+    // categorías) leía las 270k ventas (93 MB, ~2 s en frío). Postgres usa este índice cuando
+    // la consulta repite EXACTAMENTE la condición `sede ILIKE '%REALZZA%'`. Se mantiene solo
+    // en cada carga/upsert, como cualquier índice.
+    [`ix_ventas_realzza`, `ventas`, `(anio_cv, mes_cv) WHERE sede ILIKE '%REALZZA%'`],
   ];
   for (const [name, tabla, expr] of idx) {
     try { await pgPool.query(`CREATE INDEX IF NOT EXISTS ${name} ON ${tabla} ${expr}`); }
@@ -1137,10 +1143,12 @@ const DERIV_LATERAL_RZ = `
     ORDER BY gr.marca_temporal DESC LIMIT 1
   ) g ON true`;
 // Margen agregado por CodigoCV (margen_ventas es 1 fila por línea de producto).
+// LATERAL: suma solo las líneas de ESA venta (índice por codigo_cv). Antes agrupaba las
+// ~86k filas de margen_ventas en cada consulta de atribución (~8 s). Mismo resultado.
 const MARGEN_JOIN = `
-  LEFT JOIN (SELECT codigo_cv, SUM(valor_venta) AS valor_venta, SUM(margen_total) AS margen_total,
-                    MAX(cliente) AS cliente
-             FROM margen_ventas GROUP BY codigo_cv) mg ON mg.codigo_cv = v.codigo_cv`;
+  LEFT JOIN LATERAL (SELECT SUM(mv.valor_venta) AS valor_venta, SUM(mv.margen_total) AS margen_total,
+                            MAX(mv.cliente) AS cliente
+                     FROM margen_ventas mv WHERE mv.codigo_cv = v.codigo_cv) mg ON true`;
 // La lista sale de `ventas` (afectaciones, sede REALZZA STORE) para que SIEMPRE liste
 // TODAS las ventas del mes (derivadas o no), aunque aún no se hayan consolidado. Se
 // hace LEFT JOIN a `ventas_realzza` (vr) para respetar el TipoBase/AsesorVenta ya
@@ -2543,9 +2551,10 @@ function registrarLeads(canal, ruta) {
       await ensureLeadsSchema(canal);
       const tienda = tiendaRzParam(req.query.tienda);
       if (tienda !== 'REALZZA PIURA' && tienda !== 'REALZZA LIMA') return res.json({ success: true, aplica: false, fecha: null });
-      const { rows } = await pgPool.query(
+      // Casi nunca cambia (fecha del primer lead de la cuenta) → caché (se limpia en cada sync).
+      const rows = await cached(`leads-inicio|${canal}|${tienda}`, req.query.fresh, async () => (await pgPool.query(
         `SELECT MIN(make_date(anio_cr, mes_cr, dia_cr))::text AS fecha FROM ${c.tabla}
-         WHERE cuenta = 'PL' AND anio_cr IS NOT NULL AND mes_cr IS NOT NULL AND dia_cr IS NOT NULL ${leadsTiendaSQL(tienda)}`);
+         WHERE cuenta = 'PL' AND anio_cr IS NOT NULL AND mes_cr IS NOT NULL AND dia_cr IS NOT NULL ${leadsTiendaSQL(tienda)}`)).rows);
       res.json({ success: true, aplica: true, fecha: rows[0]?.fecha || null });
     } catch (error) {
       console.error(`❌ Error en GET /${ruta}/inicio-cuenta:`, error);
@@ -3197,7 +3206,7 @@ app.get('/avance-sedes', async (req, res) => {
     const mes = req.query.mes ? parseInt(req.query.mes, 10) : 0;   // 0 = todo el año
     const key = `avance-sedes|v5|${anio}|${mes}`;
     const rows = await cached(key, req.query.fresh, async () => (await pgPool.query(`
-      WITH ent AS (
+      WITH ent AS NOT MATERIALIZED (
         SELECT sede,
           CASE WHEN UPPER(COALESCE(entidad,'')) = 'LEONCITO' THEN 'PROPIO' ELSE 'ALIADO' END AS clase,
           (UPPER(COALESCE(estado_tipo_producto,'')) LIKE '%MOTO%') AS es_moto,
@@ -3256,7 +3265,7 @@ app.get('/avance-vendedor', async (req, res) => {
     const anio = parseInt(req.query.anio, 10) || new Date().getFullYear();
     const mes = req.query.mes ? parseInt(req.query.mes, 10) : 0;
     const rows = await cached(`avance-vendedor|v2|${anio}|${mes}`, req.query.fresh, async () => (await pgPool.query(`
-      WITH ent AS (
+      WITH ent AS NOT MATERIALIZED (
         SELECT sede, UPPER(TRIM(COALESCE(vendedor,''))) AS vendedor,
           CASE WHEN UPPER(COALESCE(entidad,'')) = 'LEONCITO' THEN 'PROPIO' ELSE 'ALIADO' END AS clase,
           estado_venta, monto_consolidado, anio_cv, mes_cv, anio_af, mes_af
@@ -3332,8 +3341,12 @@ const REFACT_JOIN = (x) => `
 // que NO cuentan: `LEFT JOIN refact r ... COUNT(*) FILTER (WHERE r.codigo_cv IS NULL)`.
 const REFACT_CTE = `${NC_ORIG_CTE('$1')},
       refact AS (
-        SELECT v.codigo_cv FROM ventas v
-        WHERE v.codigo_cv IN (SELECT codigo_cv FROM per) AND ${ANULADA_MISMO_MES_SQL('v.')}
+        -- LATERAL + LIMIT: busca cada venta del periodo por su PK. Con "IN (SELECT ... FROM per)"
+        -- el planificador estimaba 1 fila y hacía un semi-join de 27M comparaciones (año
+        -- completo: 11,5 s → 0,3 s). Mismo resultado.
+        SELECT p.codigo_cv FROM per p CROSS JOIN LATERAL (
+          SELECT 1 FROM ventas v WHERE v.codigo_cv = p.codigo_cv AND ${ANULADA_MISMO_MES_SQL('v.')} LIMIT 1
+        ) an
         UNION
         SELECT p.codigo_cv FROM per p ${REFACT_JOIN('p')}
       )`;
@@ -3364,7 +3377,7 @@ app.get('/reporte-global', async (req, res) => {
     const mes = req.query.mes ? parseInt(req.query.mes, 10) : 0;   // 0 = todo el año
     const dia = req.query.dia ? parseInt(req.query.dia, 10) : 0;   // 0 = sin tope de día (mes/año completo)
     const rows = await cached(`reporte-global|v5|${anio}|${mes}|${dia}`, req.query.fresh, async () => (await pgPool.query(`
-      WITH ent AS (
+      WITH ent AS NOT MATERIALIZED (
         SELECT sede,
           NULLIF(UPPER(TRIM(COALESCE(entidad,''))),'') AS entidad,
           (UPPER(COALESCE(estado_tipo_producto,'')) LIKE '%MOTO%') AS es_moto,
@@ -3529,7 +3542,7 @@ app.get('/reporte-global-motos', async (req, res) => {
     const mes = req.query.mes ? parseInt(req.query.mes, 10) : 0;
     const dia = req.query.dia ? parseInt(req.query.dia, 10) : 0;   // 0 = sin tope de día
     const rows = await cached(`reporte-global-motos|v5|${anio}|${mes}|${dia}`, req.query.fresh, async () => (await pgPool.query(`
-      WITH ent AS (
+      WITH ent AS NOT MATERIALIZED (
         SELECT
           CASE WHEN UPPER(COALESCE(entidad,'')) = 'GLOBAL GO' THEN 'GLOBAL' ELSE 'PROPIO' END AS credito,
           CASE WHEN UPPER(COALESCE(productos,'')) LIKE '%WANXIN%' THEN 'WANXIN'
@@ -3696,7 +3709,10 @@ app.get('/ventas-linea-asesor', async (req, res) => {
           SUM(valor_venta) FILTER (WHERE linea_real ILIKE '%motocic%')  AS v_motos,
           SUM(valor_venta) FILTER (WHERE linea_real ILIKE '%melamina%') AS v_melamina,
           SUM(valor_venta) AS v_total
-        FROM margen_ventas GROUP BY codigo_cv
+        FROM margen_ventas
+        -- solo las ventas que usa base (Realzza): evita agrupar todo margen_ventas
+        WHERE codigo_cv IN (SELECT codigo_cv FROM ventas WHERE sede ILIKE '%REALZZA%')
+        GROUP BY codigo_cv
       ),
       base AS (
         SELECT v.codigo_cv, v.estado_venta, v.monto_consolidado, v.anio_cv, v.mes_cv, v.anio_af, v.mes_af,
@@ -3742,7 +3758,9 @@ app.get('/ventas-linea-asesor', async (req, res) => {
           SUM(valor_venta) FILTER (WHERE linea_real ILIKE '%motocic%')  AS v_motos,
           SUM(valor_venta) FILTER (WHERE linea_real ILIKE '%melamina%') AS v_melamina,
           SUM(valor_venta) AS v_total
-        FROM margen_ventas GROUP BY codigo_cv
+        FROM margen_ventas
+        WHERE codigo_cv IN (SELECT codigo_cv FROM ventas_call)   -- solo las que usa base
+        GROUP BY codigo_cv
       ),
       base AS (
         -- ventas_call = histórico consolidado (botón "Consolidar → Ventas Call"), la
