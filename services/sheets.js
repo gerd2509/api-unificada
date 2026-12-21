@@ -56,7 +56,7 @@ aplicarAlcance(app, [
   { ruta: '/asistencia', modulos: ['registro-asistencia'], sede: 'sede',
     forma: (d, ctx, filtrar) => (ctx.propio ? d.filter(x => x.usuario === ctx.usuario) : filtrar(d)) },
   { ruta: '/asistencia', metodo: 'POST', modulos: ['registro-asistencia'] },
-  { ruta: ['/horarios/reglas', '/horarios/cambios'], modulos: ['horarios', 'cierre'], libre: true },
+  { ruta: ['/horarios/reglas', '/horarios/cambios'], modulos: ['horarios', 'cierre', 'evaluacion-vendedor'], libre: true },   // Evaluación: días laborables de Chiclayo
   // Cambiar el horario: solo el de su propia sede.
   { ruta: '/horarios/reglas', metodo: 'PUT', modulos: ['horarios'], antes: cuerpoDeSuSede('sede') },
   { ruta: '/horarios/cambios', metodo: 'POST', modulos: ['horarios'], antes: cuerpoDeSuSede('sede') },

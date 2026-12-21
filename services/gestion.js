@@ -76,6 +76,7 @@ aplicarAlcance(app, [
     forma: (d, ctx) => ({ ...d, tiendas: ctx.propio ? [] : d.tiendas.filter(t => ctx.global || ctx.sedeOk(t.tienda, true)) }) },
   { ruta: '/eval-soporte', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
   { ruta: '/ruge/evaluaciones', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
+  { ruta: '/ruge/gestion-mes', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'asesor', cap: true },
   { ruta: '/ruge/supervisores', modulos: ['evaluacion-vendedor'], tiendaCap: true,
     forma: (d, ctx) => (ctx.global && !ctx.propio ? d : ruge.soloTiendas(d, (t) => !ctx.propio && ctx.sedeOk(t, true))) },
   { ruta: '/eval-vendedor', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', cap: true,
@@ -2763,6 +2764,35 @@ async function cumplimientoSupervisores(anio, mes, fuera = []) {
   const ok = (r) => !fuera.includes(evNombre(r.vendedor));
   return ruge.cumplimiento({ anio, mes, hoy, equipo: equipo.filter(ok), notas: notas.filter(ok), exclusiones });
 }
+
+// GET /ruge/gestion-mes?anio=&mes=  → gestión de cada asesor Realzza por día del mes (hasta hoy),
+// sin la de agendamientos pasados. La web calcula el % con las metas (30/5/5/2) y los días laborables.
+app.get('/ruge/gestion-mes', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    const hoy = hoyLimaIso();
+    const anio = parseInt(req.query.anio, 10) || +hoy.slice(0, 4), mes = parseInt(req.query.mes, 10) || +hoy.slice(5, 7);
+    if (mes < 1 || mes > 12 || anio < 2025) return res.status(400).json({ success: false, message: 'Mes inválido.' });
+    const ini = `${anio}-${String(mes).padStart(2, '0')}-01`;
+    const fin = new Date(Date.UTC(anio, mes, 0)).toISOString().slice(0, 10);
+    if (ini > hoy) return res.json([]);
+    const hasta = fin < hoy ? fin : hoy;
+    const desdeAg = mes === 1 ? `${anio - 1}-12-01` : `${anio}-${String(mes - 1).padStart(2, '0')}-01`;
+    const TS = `to_char(marca_temporal, 'YYYY-MM-DD HH24:MI:SS') AS ts`;
+    const [registros, agendas] = await Promise.all([
+      pgPool.query(`SELECT 'G' AS fuente, id, to_char(marca_temporal, 'YYYY-MM-DD') AS fecha, UPPER(TRIM(asesor_realzza)) AS asesor, dni_cliente AS dni, celular_gestionado AS cel, estado_gestion AS estado, motivo_interes AS motivo, NULL AS mp
+          FROM gestion_realzza WHERE marca_temporal >= $1::date AND marca_temporal < $2::date + 1
+        UNION ALL SELECT 'K', id, to_char(marca_temporal, 'YYYY-MM-DD'), UPPER(TRIM(asesor)), dni_cliente, celular_gestionado, estado_gestion, motivo_interes, market_place
+          FROM gestion_kommo WHERE UPPER(canal) = 'REALZZA' AND marca_temporal >= $1::date AND marca_temporal < $2::date + 1`, [ini, hasta]),
+      pgPool.query(`SELECT UPPER(TRIM(asesor_realzza)) AS asesor, dni_cliente AS dni, celular_gestionado AS cel, fecha_interes_agendamiento::text AS fecha, ${TS}
+          FROM gestion_realzza WHERE UPPER(TRIM(motivo_interes)) = $3 AND marca_temporal >= $1::date AND marca_temporal < $2::date
+        UNION ALL SELECT UPPER(TRIM(asesor)), dni_cliente, celular_gestionado, fecha_interes_agend::text, ${TS}
+          FROM gestion_kommo WHERE UPPER(canal) = 'REALZZA' AND UPPER(TRIM(motivo_interes)) = $3 AND marca_temporal >= $1::date AND marca_temporal < $2::date
+        ORDER BY ts`, [desdeAg, hasta, panel.AGENDAR]),
+    ]);
+    res.json(panel.gestionPorDia(registros.rows, agendas.rows, ini, hasta));
+  } catch (e) { console.error('❌ GET /ruge/gestion-mes', e); res.status(500).json({ success: false, message: 'No se pudo obtener la gestión del mes.' }); }
+});
 
 // GET /ruge/supervisores?anio=&mes=  → semanas del mes, por tienda, y resumen
 app.get('/ruge/supervisores', async (req, res) => {

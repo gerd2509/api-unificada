@@ -100,6 +100,21 @@ function contarGestion(registros, agendas, hoy) {
   }
   return [...por.values()].map(({ dnis, ...g }) => ({ ...g, llamadas: dnis.size }));
 }
+/** Gestión por asesor y día de un rango: misma regla que contarGestion, día por día.
+ *  registros llevan `fecha` (YYYY-MM-DD); agendas, del más antiguo al más reciente. */
+function gestionPorDia(registros, agendas, desde, hasta) {
+  const porDia = new Map();
+  for (const r of registros) if (r.fecha >= desde && r.fecha <= hasta) {
+    if (!porDia.has(r.fecha)) porDia.set(r.fecha, []);
+    porDia.get(r.fecha).push(r);
+  }
+  const out = [];
+  for (const [fecha, regs] of [...porDia.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const previas = agendas.filter(a => a.ts.slice(0, 10) < fecha);
+    for (const g of contarGestion(regs, previas, fecha)) out.push({ fecha, ...g });
+  }
+  return out;
+}
 async function gestionDeHoy(q, hoy) {
   const [y, m] = hoy.split('-').map(Number);
   const desde = m === 1 ? `${y - 1}-12-01` : `${y}-${String(m - 1).padStart(2, '0')}-01`;
@@ -242,4 +257,4 @@ async function cargarPanel({ query, jefes, cumplimiento, motos, ahora, anio, mes
   };
 }
 
-module.exports = { FUERA_DEL_PANEL, contarGestion, REPORTES_DIA, META_RELLAMADAS, MEDIR_DESDE, SEGUIMIENTO_DESDE, diasDelMes, procesosDelMes, cargarPanel };
+module.exports = { FUERA_DEL_PANEL, contarGestion, gestionPorDia, AGENDAR, REPORTES_DIA, META_RELLAMADAS, MEDIR_DESDE, SEGUIMIENTO_DESDE, diasDelMes, procesosDelMes, cargarPanel };
