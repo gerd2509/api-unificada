@@ -4,7 +4,10 @@
 // carga de Excel → Postgres/Neon (misma BD y mismas tablas que usaba el monolito).
 // Endpoints:
 //   POST /ventas/import           (multipart "archivo")   → upsert por CodigoCV
+//   POST /ventas/import/lote      ({headers, rows} JSON)  → upsert por partes (el navegador lee el Excel)
+//   POST /ventas/import/fin                                → registra la carga
 //   GET  /ventas/estado                                    → total + última carga
+//   POST /primeras-cuotas/import/lote · /fin, GET /primeras-cuotas/estado → reemplazo por CodigoCV
 //   GET  /ventas?anio=&mes=&sede=                          → filas para consumidores
 //   POST /margen-ventas/import    (multipart "archivo")   → reemplazo por CodigoCV
 //   GET  /margen-ventas/estado
@@ -30,7 +33,7 @@ app.use(crearRequireAuth());   // todas las rutas de este servicio exigen sesió
 app.use(leerCuerpo('20mb'));
 // Quién puede escribir (validado aquí, no en el navegador). Ningún asesor carga ni edita ventas.
 aplicarReglas(app, [
-  { rutas: ['/ventas/import', '/ventas-call/import', '/ventas-realzza/import', '/margen-ventas/import',
+  { rutas: ['/ventas/import', '/ventas-call/import', '/ventas-realzza/import', '/margen-ventas/import', '/primeras-cuotas/import',
             '/leads-kommo-call/import', '/leads-kommo-realzza/import', '/meta-sede', '/meta-tipo-base'], nivel: 'admin' },
   { rutas: ['/ventas-call', '/ventas-realzza', '/ventas-sedes'], nivel: 'jefatura', modulos: ['atribucion-call'] },
   { rutas: ['/metas-avance'], nivel: 'jefatura', modulos: ['avance-metas', 'avance-cartera'] },
@@ -250,6 +253,49 @@ const VENTAS_COLS = [
   'tipo_cliente', 'dia_af', 'mes_af', 'anio_af',
 ];
 
+// Columnas EXTRA de la consulta ampliada de AFECTACIONES (para la Generación de Base).
+// Solo se escriben si el archivo trae esa cabecera: un Excel con la consulta de siempre
+// no las borra. [columna BD, tipo SQL, conversor, cabeceras aceptadas].
+const VENTAS_EXTRA = [
+  ['codigo_ct',          'TEXT',          toStr,      ['CodigoCT']],
+  ['contrato',           'TEXT',          toStr,      ['Contrato']],
+  ['comprobante',        'TEXT',          toStr,      ['Comprobante']],
+  ['local_venta',        'TEXT',          toStr,      ['Local']],
+  ['clase_cliente',      'TEXT',          toStr,      ['ClaseCliente']],
+  ['monto_contado',      'NUMERIC(14,2)', toNum,      ['MontoContado']],
+  ['monto_cuota',        'NUMERIC(14,2)', toNum,      ['MontoDeCuota', 'MontoCuota']],
+  ['cancelado',          'NUMERIC(14,2)', toNum,      ['Cancelado']],
+  ['saldo',              'NUMERIC(14,2)', toNum,      ['Saldo']],
+  ['fecha_ultima_cuota', 'DATE',          v => toFechaISO(v), ['FechaUltimaCuota']],
+  ['fecha_ultimo_pago',  'DATE',          v => toFechaISO(v), ['FechaUltimoPago']],
+  ['dias_atrasados',     'INTEGER',       toInt,      ['DiasAtrasados']],
+  ['nro_cuotas_pagadas', 'INTEGER',       toInt,      ['NroCuotaspagadas', 'NroCuotasPagadas']],
+  ['departamento',       'TEXT',          toStr,      ['Departamento']],
+  ['provincia',          'TEXT',          toStr,      ['Provincia']],
+  ['distrito',           'TEXT',          toStr,      ['Distrito']],
+  ['zona',               'TEXT',          toStr,      ['Zona']],
+  ['centro_poblado',     'TEXT',          toStr,      ['CentroPoblado']],
+  ['tipo_via',           'TEXT',          toStr,      ['TipoVia']],
+  ['nombre_via',         'TEXT',          toStr,      ['NombreVia']],
+  ['numero_via',         'TEXT',          toStr,      ['NumeroVia']],
+  ['tipo_zona',          'TEXT',          toStr,      ['TipoZona']],
+  ['referencia',         'TEXT',          toStr,      ['Referencia']],
+  ['telefono',           'TEXT',          toStr,      ['Telefono']],
+  ['fax',                'TEXT',          toStr,      ['Fax']],
+  ['movil',              'TEXT',          toStr,      ['Movil']],
+  ['nextel',             'TEXT',          toStr,      ['Nextel']],
+  ['referidos',          'TEXT',          toStr,      ['Referidos']],
+  ['condicion_domicilio','TEXT',          toStr,      ['CondicionDomicilio']],
+  ['situacion_laboral',  'TEXT',          toStr,      ['Situacionlaboral', 'SituacionLaboral']],
+  ['estabilidad',        'TEXT',          toStr,      ['Estabilidad']],
+  ['cme6',               'TEXT',          toStr,      ['CME6']],
+  ['cme12',              'TEXT',          toStr,      ['CME12']],
+];
+// Columnas que devuelve GET /ventas (las de siempre): las EXTRA no viajan a los módulos.
+const VENTAS_SELECT = [...VENTAS_COLS, 'fecha_cv', 'fecha_af', 'updated_at', 'created_at', 'asesor_venta',
+  'asesor_manual', 'atrib_contacto', 'atrib_tipo_cliente', 'atrib_tipo_base', 'atrib_extranjero',
+  'atrib_fuente_sede', 'atrib_sede_manual'].join(', ');
+
 let ventasSchemaLista = false;
 async function ensureVentasSchema() {
   if (!pgPool || ventasSchemaLista) return;
@@ -304,6 +350,9 @@ async function ensureVentasSchema() {
                  WHERE table_name='ventas' AND column_name='tipo_credito')
       THEN ALTER TABLE ventas RENAME COLUMN tipo_venta TO tipo_credito; END IF;
     END $$;
+    -- Consulta ampliada de AFECTACIONES (Generación de Base): columnas nuevas, vacías hasta
+    -- que se suba un archivo que las traiga. Agregar columnas sin DEFAULT no reescribe la tabla.
+    ${VENTAS_EXTRA.map(([c, t]) => `ALTER TABLE ventas ADD COLUMN IF NOT EXISTS ${c} ${t};`).join('\n    ')}
   `);
   ventasSchemaLista = true;
 }
@@ -343,16 +392,29 @@ function mapVentaRow(r) {
   ];
 }
 
-const VENTAS_SET = VENTAS_COLS.slice(1).map(c => `${c} = EXCLUDED.${c}`).join(', ') + ', updated_at = now()';
-async function upsertVentasChunk(client, chunk) {
+// Columnas EXTRA que trae el archivo (según sus cabeceras).
+function extrasDe(cabeceras) {
+  const set = new Set(cabeceras);
+  return VENTAS_EXTRA.filter(([, , , keys]) => keys.some(k => set.has(k)));
+}
+// Fila base + valores de las columnas EXTRA presentes (mismo orden que `extras`).
+function mapVentaRowExt(r, extras) {
+  const base = mapVentaRow(r);
+  if (!base || !extras.length) return base;
+  return base.concat(extras.map(([, , conv, keys]) => conv(pickCol(r, ...keys))));
+}
+
+async function upsertVentasChunk(client, chunk, extras = []) {
+  const cols = VENTAS_COLS.concat(extras.map(e => e[0]));
+  const set = cols.slice(1).map(c => `${c} = EXCLUDED.${c}`).join(', ') + ', updated_at = now()';
   const params = [];
   const tuples = chunk.map((row, i) => {
-    const base = i * VENTAS_COLS.length;
+    const base = i * cols.length;
     params.push(...row);
-    return '(' + VENTAS_COLS.map((_, j) => `$${base + j + 1}`).join(',') + ')';
+    return '(' + cols.map((_, j) => `$${base + j + 1}`).join(',') + ')';
   });
-  const sql = `INSERT INTO ventas (${VENTAS_COLS.join(',')}) VALUES ${tuples.join(',')}
-    ON CONFLICT (codigo_cv) DO UPDATE SET ${VENTAS_SET}
+  const sql = `INSERT INTO ventas (${cols.join(',')}) VALUES ${tuples.join(',')}
+    ON CONFLICT (codigo_cv) DO UPDATE SET ${set}
     RETURNING (xmax = 0) AS inserted`;
   const { rows } = await client.query(sql, params);
   let inserted = 0;
@@ -374,9 +436,10 @@ app.post('/ventas/import', upload.single('archivo'), async (req, res) => {
 
     // Dedupe por codigo_cv (la última ocurrencia gana). Evita el error de Postgres
     // "ON CONFLICT DO UPDATE cannot affect row a second time".
+    const extras = extrasDe(raw.length ? Object.keys(raw[0]) : []);
     const byCode = new Map();
     for (const r of raw) {
-      const m = mapVentaRow(r);
+      const m = mapVentaRowExt(r, extras);
       if (m) byCode.set(m[0], m);
     }
     const rows = Array.from(byCode.values());
@@ -391,7 +454,7 @@ app.post('/ventas/import', upload.single('archivo'), async (req, res) => {
       await client.query('BEGIN');
       const CHUNK = 1000;
       for (let i = 0; i < rows.length; i += CHUNK) {
-        const r = await upsertVentasChunk(client, rows.slice(i, i + CHUNK));
+        const r = await upsertVentasChunk(client, rows.slice(i, i + CHUNK), extras);
         insertados += r.inserted;
         actualizados += r.updated;
       }
@@ -412,6 +475,184 @@ app.post('/ventas/import', upload.single('archivo'), async (req, res) => {
   } catch (error) {
     console.error('❌ Error en POST /ventas/import:', error);
     res.status(500).json({ success: false, message: 'No se pudo importar el archivo de ventas.' });
+  }
+});
+
+// ── Carga POR PARTES: el navegador lee el Excel y manda bloques {headers, rows} ──────────
+// El servidor (512 MB) no puede abrir un Excel de AFECTACIONES desde 2020 con todas las
+// columnas; así solo procesa unos miles de filas a la vez, cada bloque en su transacción.
+const LOTE_MAX = 6000;   // el navegador manda ≤2000 (ventas) o ~4500 (primeras cuotas, sin partir un CV)
+// Convierte {headers, rows} (arreglos) en objetos {cabecera: valor}. null si viene mal.
+function filasDeLote(body) {
+  const headers = Array.isArray(body && body.headers) ? body.headers.map(h => String(h ?? '').trim()) : null;
+  const rows = Array.isArray(body && body.rows) ? body.rows : null;
+  if (!headers || !headers.length || !rows || rows.length > LOTE_MAX) return null;
+  const objs = [];
+  for (const fila of rows) {
+    if (!Array.isArray(fila)) continue;
+    const o = {};
+    headers.forEach((h, i) => { if (h) o[h] = fila[i] ?? ''; });
+    objs.push(o);
+  }
+  return { headers, objs };
+}
+
+app.post('/ventas/import/lote', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const lote = filasDeLote(req.body);
+  if (!lote) return res.status(400).json({ success: false, message: `Bloque inválido (máximo ${LOTE_MAX} filas).` });
+  try {
+    const extras = extrasDe(lote.headers);
+    const byCode = new Map();
+    for (const r of lote.objs) { const m = mapVentaRowExt(r, extras); if (m) byCode.set(m[0], m); }
+    const rows = Array.from(byCode.values());
+    if (!rows.length) return res.json({ success: true, filas: 0, insertados: 0, actualizados: 0 });
+    await ensureVentasSchema();
+    const client = await pgPool.connect();
+    let insertados = 0, actualizados = 0;
+    try {
+      await client.query('BEGIN');
+      for (let i = 0; i < rows.length; i += 1000) {
+        const r = await upsertVentasChunk(client, rows.slice(i, i + 1000), extras);
+        insertados += r.inserted; actualizados += r.updated;
+      }
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+    res.json({ success: true, filas: rows.length, insertados, actualizados, extras: extras.length });
+  } catch (e) {
+    console.error('❌ POST /ventas/import/lote:', e);
+    res.status(500).json({ success: false, message: 'No se pudo guardar un bloque de ventas.' });
+  }
+});
+
+// Cierra una carga por partes: deja el registro en ventas_cargas (lo que muestra "Última carga").
+app.post('/ventas/import/fin', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    const b = req.body || {};
+    await ensureVentasSchema();
+    await pgPool.query(
+      `INSERT INTO ventas_cargas (cargado_por, archivo, filas, insertados, actualizados) VALUES ($1,$2,$3,$4,$5)`,
+      [toStr(b.cargado_por), toStr(b.archivo), toInt(b.filas) || 0, toInt(b.insertados) || 0, toInt(b.actualizados) || 0]);
+    res.json({ success: true, updated_at: new Date().toISOString() });
+  } catch (e) {
+    console.error('❌ POST /ventas/import/fin:', e);
+    res.status(500).json({ success: false, message: 'No se pudo registrar la carga.' });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 🧾 PRIMERAS CUOTAS (cronograma de cuotas por CodigoCV) — Generación de Base.
+// Fuente: vista excel_CuadroVentas_Afectaciones_Comportamiento_Primeras_Cuotas (9 columnas).
+// Un CodigoCV tiene varias cuotas → carga = REEMPLAZO por CodigoCV (como el margen). El
+// navegador agrupa las filas para que todas las cuotas de un CodigoCV vayan en el mismo bloque.
+// ─────────────────────────────────────────────────────────────────────────────
+const PC_COLS = ['codigo_cv', 'numero', 'capital', 'interes', 'monto_cuota', 'vencimiento',
+  'monto_pagado', 'fecha_pago', 'estado_tipo_producto'];
+let pcSchemaLista = false;
+async function ensurePrimerasCuotasSchema() {
+  if (!pgPool || pcSchemaLista) return;
+  await pgPool.query(`
+    CREATE TABLE IF NOT EXISTS primeras_cuotas (
+      id                   BIGSERIAL PRIMARY KEY,
+      codigo_cv            BIGINT NOT NULL,
+      numero               INTEGER,
+      capital              NUMERIC(14,2),
+      interes              NUMERIC(14,2),
+      monto_cuota          NUMERIC(14,2),
+      vencimiento          DATE,
+      monto_pagado         NUMERIC(14,2),
+      fecha_pago           DATE,
+      estado_tipo_producto TEXT,
+      created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS ix_primeras_cuotas_cv ON primeras_cuotas (codigo_cv);
+    CREATE TABLE IF NOT EXISTS primeras_cuotas_cargas (
+      id           BIGSERIAL PRIMARY KEY,
+      cargado_por  TEXT,
+      archivo      TEXT,
+      filas        INTEGER,
+      codigos      INTEGER,
+      reemplazados INTEGER,
+      creado_en    TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+  `);
+  pcSchemaLista = true;
+}
+function mapPrimeraCuota(r) {
+  const codigo = toInt(pickCol(r, 'CodigoCV', 'codigo_cv', 'CODIGOCV'));
+  if (codigo === null) return null;
+  return [
+    codigo,
+    toInt(pickCol(r, 'Numero', 'Número', 'numero')),
+    toNum(pickCol(r, 'Capital', 'capital')),
+    toNum(pickCol(r, 'Interes', 'Interés', 'interes')),
+    toNum(pickCol(r, 'MontoCuota', 'monto_cuota')),
+    toFechaISO(pickCol(r, 'Vencimiento', 'vencimiento')),
+    toNum(pickCol(r, 'MontoPagado', 'monto_pagado')),
+    toFechaISO(pickCol(r, 'FechaPago', 'fecha_pago')),
+    toStr(pickCol(r, 'EstadoTipoProducto', 'estado_tipo_producto')),
+  ];
+}
+
+app.post('/primeras-cuotas/import/lote', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const lote = filasDeLote(req.body);
+  if (!lote) return res.status(400).json({ success: false, message: `Bloque inválido (máximo ${LOTE_MAX} filas).` });
+  try {
+    const rows = lote.objs.map(mapPrimeraCuota).filter(Boolean);
+    if (!rows.length) return res.json({ success: true, filas: 0, codigos: 0, reemplazados: 0 });
+    const codigos = Array.from(new Set(rows.map(r => r[0])));
+    await ensurePrimerasCuotasSchema();
+    const client = await pgPool.connect();
+    let reemplazados = 0;
+    try {
+      await client.query('BEGIN');
+      const del = await client.query('DELETE FROM primeras_cuotas WHERE codigo_cv = ANY($1::bigint[])', [codigos]);
+      reemplazados = del.rowCount;
+      for (let i = 0; i < rows.length; i += 5000) {   // 9 cols × 5000 = 45k parámetros (< 65535)
+        const chunk = rows.slice(i, i + 5000), params = [];
+        const tuples = chunk.map((row, k) => {
+          params.push(...row);
+          return '(' + PC_COLS.map((_, j) => `$${k * PC_COLS.length + j + 1}`).join(',') + ')';
+        });
+        await client.query(`INSERT INTO primeras_cuotas (${PC_COLS.join(',')}) VALUES ${tuples.join(',')}`, params);
+      }
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+    res.json({ success: true, filas: rows.length, codigos: codigos.length, reemplazados });
+  } catch (e) {
+    console.error('❌ POST /primeras-cuotas/import/lote:', e);
+    res.status(500).json({ success: false, message: 'No se pudo guardar un bloque de primeras cuotas.' });
+  }
+});
+
+app.post('/primeras-cuotas/import/fin', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    const b = req.body || {};
+    await ensurePrimerasCuotasSchema();
+    await pgPool.query(
+      `INSERT INTO primeras_cuotas_cargas (cargado_por, archivo, filas, codigos, reemplazados) VALUES ($1,$2,$3,$4,$5)`,
+      [toStr(b.cargado_por), toStr(b.archivo), toInt(b.filas) || 0, toInt(b.codigos) || 0, toInt(b.reemplazados) || 0]);
+    res.json({ success: true, updated_at: new Date().toISOString() });
+  } catch (e) {
+    console.error('❌ POST /primeras-cuotas/import/fin:', e);
+    res.status(500).json({ success: false, message: 'No se pudo registrar la carga.' });
+  }
+});
+
+app.get('/primeras-cuotas/estado', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    await ensurePrimerasCuotasSchema();
+    const { rows } = await pgPool.query('SELECT COUNT(*)::int AS total, MAX(created_at) AS updated_at FROM primeras_cuotas');
+    const { rows: cargas } = await pgPool.query(
+      'SELECT cargado_por, archivo, filas, codigos, reemplazados, creado_en FROM primeras_cuotas_cargas ORDER BY id DESC LIMIT 1');
+    res.json({ success: true, total: rows[0].total, updated_at: rows[0].updated_at, ultimaCarga: cargas[0] || null });
+  } catch (e) {
+    console.error('❌ GET /primeras-cuotas/estado:', e);
+    res.status(500).json({ success: false, message: 'No se pudo obtener el estado de primeras cuotas.' });
   }
 });
 
@@ -476,7 +717,7 @@ app.get('/ventas', async (req, res) => {
     const cols = lite
       ? `codigo_cv, sede, vendedor, entidad, estado_venta, estado_tipo_producto, tipo_credito, productos, cliente_venta,
          doc_identidad, monto_consolidado, cuota_inicial, cuotas, anio_cv, mes_cv, dia_cv, anio_af, mes_af, dia_af, atrib_fuente_sede`
-      : '*';
+      : VENTAS_SELECT;   // las de siempre: las columnas EXTRA (Generación de Base) no viajan
     // ?refact=1 (y siempre en Mi Panel, que pide un vendedor): marca `es_refacturacion` para
     // contar operaciones/motos al cierre del mes sin pagar dos veces la re-venta.
     const conRefact = !!req.query.vendedor || String(req.query.refact || '') === '1';
