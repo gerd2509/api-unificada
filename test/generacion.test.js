@@ -2,11 +2,12 @@
 // BD FALSA (pg simulado): nada toca producción.
 const R = require('path').join(__dirname, '..') + '/'; const M = require('module');
 process.env.JWT_SECRET = 'prueba'; process.env.DATABASE_URL = 'postgres://falsa'; process.env.PUSH_SCHEDULER = 'off';
-let U = {}; const ins = [];
+let U = {}; const ins = []; const qs = [];
 class Pool {
   on() {}
   async connect() { return { query: this.query.bind(this), release() {} }; }
   async query(q, p) {
+    qs.push(q);
     if (/FROM usuarios WHERE lower\(usuario\)/.test(q)) return { rows: [{ id: 1, activo: true, debe_cambiar_password: false, password_cambiada_en: null, ...U }] };
     if (/SELECT id FROM generacion_base WHERE id/.test(q)) return { rows: [{ id: p[0] }] };
     if (/SELECT tipo, to_char\(fecha_corte/.test(q)) return { rows: [{ tipo: 'QUINCENA', corte: '2026-11-30' }] };
@@ -54,6 +55,8 @@ const s = app.listen(0, async () => {
   const qc = ins.find(x => /INSERT INTO generacion_candidatos/.test(x.q));
   ok('candidatos: corte y generación como parámetros', qc && qc.p[0] === '2026-11-30' && qc.p[1] === 1);
   ok('candidatos: quincena = solo retanqueo (sin dormidos en entra)', qc && !/OR dormido\)/.test(qc.q));
+  ok('candidatos: cruce con base y gestión Call del mes', ins.length >= 0 && qs.some(q => /UPDATE generacion_candidatos c\s+SET en_gestion/.test(q) && /FROM gestion_call/.test(q) && /cartera_piso_cli/.test(q)));
+  ok('candidatos: quincena quita los que no son nuevos', qs.some(q => /Ya está en la base del mes/.test(q)));
   ok('candidatos: motivo en orden', /WHEN NOT c_adeuda THEN 'Adeuda 3 o más cuotas'/.test(gen._test.MOTIVO_SQL));
   ok('admin: ve tablas fijas', await go('GET', '/generacion/config') === 200);
   ok('microzona sin nombre = 400', await go('PUT', '/generacion/config/microzona', {}) === 400);

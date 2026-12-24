@@ -146,6 +146,8 @@ async function ensureSchema() {
       PRIMARY KEY (generacion_id, dni)
     );
     ALTER TABLE generacion_base ADD COLUMN IF NOT EXISTS candidatos_en TIMESTAMPTZ;
+    ALTER TABLE generacion_candidatos ADD COLUMN IF NOT EXISTS en_base BOOLEAN NOT NULL DEFAULT false;
+    ALTER TABLE generacion_candidatos ADD COLUMN IF NOT EXISTS en_gestion BOOLEAN NOT NULL DEFAULT false;
   `);
   await sembrarFijas();
   schemaListo = true;
@@ -356,6 +358,30 @@ app.get('/generaciones/:id/resumen', async (req, res) => {
 // ── Paso 2: candidatos ───────────────────────────────────────────────────────
 // Calcula (en Postgres) el Filtrador con la fecha de corte de la generación y lo guarda.
 // Retanqueo = pasa las 10 condiciones; FIN_MES suma además los dormidos.
+// «Base actual» del mes de la fecha de corte (= hoja BASE ACTUAL del libro «OBTENER NUEVOS»):
+//   · en_gestion: DNI gestionado por el CONTACT CENTER (gestion_call) en el mes en curso, hasta el corte.
+//   · en_base: DNI de la base asignada de ese mes = cartera de piso guardada (Tendencia de Cartera)
+//     + lo que entró en la generación de FIN DE MES de ese mes.
+// En la QUINCENA solo entran los NUEVOS (ni en base ni gestionados); en FIN DE MES es informativo.
+const SQL_CRUCE_BASE = `
+  WITH ges AS (
+    SELECT DISTINCT btrim(dni_cliente) AS dni FROM gestion_call
+    WHERE marca_temporal >= date_trunc('month', $2::date) AND marca_temporal < $2::date + 1
+  ), bas AS (
+    SELECT btrim(dni) AS dni FROM cartera_piso_cli
+    WHERE anio = EXTRACT(YEAR FROM $2::date)::int AND mes = EXTRACT(MONTH FROM $2::date)::int
+    UNION
+    SELECT x.dni FROM generacion_candidatos x JOIN generacion_base b ON b.id = x.generacion_id
+    WHERE b.tipo = 'FIN_MES' AND b.periodo = to_char($2::date, 'YYYY-MM') AND b.id <> $1 AND x.entra
+  )
+  UPDATE generacion_candidatos c
+  SET en_gestion = c.dni IN (SELECT dni FROM ges), en_base = c.dni IN (SELECT dni FROM bas)
+  WHERE c.generacion_id = $1`;
+const SQL_QUITAR_NO_NUEVOS = `
+  UPDATE generacion_candidatos SET entra = false,
+    motivo = CASE WHEN en_base THEN 'Ya está en la base del mes' ELSE 'Ya gestionado por el contact este mes' END
+  WHERE generacion_id = $1 AND entra AND (en_base OR en_gestion)`;
+
 const MOTIVO_SQL = 'CASE ' + CONDICIONES.map(([c, t]) => `WHEN NOT ${c} THEN '${t}'`).join(' ') + ' END';
 
 app.post('/generaciones/:id/candidatos', async (req, res) => {
@@ -379,6 +405,8 @@ app.post('/generaciones/:id/candidatos', async (req, res) => {
                CASE WHEN ${entra} THEN NULL ELSE ${MOTIVO_SQL} END
         FROM (${sqlCandidatos()}) x(${COLS_CANDIDATO.join(', ')})`, [corte, id]);
       n = r.rowCount;
+      await client.query(SQL_CRUCE_BASE, [id, corte]);
+      if (tipo === 'QUINCENA') await client.query(SQL_QUITAR_NO_NUEVOS, [id]);
       await client.query('UPDATE generacion_base SET candidatos_en = now(), actualizado_en = now() WHERE id = $1', [id]);
       await client.query('COMMIT');
     } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
@@ -394,19 +422,30 @@ app.get('/generaciones/:id/candidatos/resumen', async (req, res) => {
   const id = ent(req.params.id);
   try {
     await ensureSchema();
-    const [tot, mot, vig, gen] = await Promise.all([
+    const [tot, mot, vig, gen, fuente] = await Promise.all([
       pgPool.query(`SELECT COUNT(*)::int universo, COUNT(*) FILTER (WHERE entra)::int entran,
                            COUNT(*) FILTER (WHERE retanqueo)::int retanqueo,
                            COUNT(*) FILTER (WHERE dormido)::int dormidos,
-                           COUNT(*) FILTER (WHERE dormido AND NOT retanqueo)::int dormidos_extra
+                           COUNT(*) FILTER (WHERE dormido AND NOT retanqueo)::int dormidos_extra,
+                           COUNT(*) FILTER (WHERE retanqueo AND en_base)::int ret_en_base,
+                           COUNT(*) FILTER (WHERE retanqueo AND en_gestion AND NOT en_base)::int ret_en_gestion,
+                           COUNT(*) FILTER (WHERE retanqueo AND NOT en_base AND NOT en_gestion)::int ret_nuevos
                     FROM generacion_candidatos WHERE generacion_id = $1`, [id]),
       pgPool.query(`SELECT motivo, COUNT(*)::int n FROM generacion_candidatos
                     WHERE generacion_id = $1 AND NOT entra GROUP BY motivo ORDER BY n DESC`, [id]),
       pgPool.query(`SELECT vigencia, COUNT(*)::int n FROM generacion_candidatos
                     WHERE generacion_id = $1 AND entra GROUP BY vigencia ORDER BY n DESC`, [id]),
       pgPool.query(`SELECT candidatos_en FROM generacion_base WHERE id = $1`, [id]),
+      // De dónde sale la «base actual» del mes (para que se vea si falta algo).
+      pgPool.query(`
+        SELECT to_char(g.fecha_corte, 'YYYY-MM') mes,
+               (SELECT filas FROM cartera_piso_mes m WHERE m.anio = EXTRACT(YEAR FROM g.fecha_corte)::int
+                  AND m.mes = EXTRACT(MONTH FROM g.fecha_corte)::int) cartera_piso,
+               (SELECT COUNT(*)::int FROM generacion_candidatos x JOIN generacion_base b ON b.id = x.generacion_id
+                  WHERE b.tipo = 'FIN_MES' AND b.periodo = to_char(g.fecha_corte, 'YYYY-MM') AND b.id <> g.id AND x.entra) fin_mes
+        FROM generacion_base g WHERE g.id = $1`, [id]).catch(() => ({ rows: [{}] })),
     ]);
-    res.json({ success: true, ...tot.rows[0], descartes: mot.rows, por_vigencia: vig.rows,
+    res.json({ success: true, ...tot.rows[0], descartes: mot.rows, por_vigencia: vig.rows, base_actual: fuente.rows[0] || {},
       calculado_en: gen.rows[0]?.candidatos_en || null });
   } catch (e) { console.error('❌ GET /generaciones/:id/candidatos/resumen:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
 });
@@ -420,7 +459,7 @@ app.get('/generaciones/:id/candidatos', async (req, res) => {
     const { rows } = await pgPool.query(`
       SELECT dni, cuotas_adeuda, cuotas_pagadas, to_char(ultima_fecha_pago,'YYYY-MM-DD') ultima_fecha_pago, dias,
              atraso_max, ult_estado, vivienda, microzona, tipo_cliente, to_char(vcto_prox,'YYYY-MM-DD') vcto_prox,
-             atraso_ult_cv, rango, vigencia, retanqueo, dormido, entra, motivo
+             atraso_ult_cv, rango, vigencia, retanqueo, dormido, en_base, en_gestion, entra, motivo
       FROM generacion_candidatos WHERE generacion_id = $1 ${todos ? '' : 'AND entra'}
       ORDER BY dni LIMIT 80000`, [id]);
     res.json(rows);
