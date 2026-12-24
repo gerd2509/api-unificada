@@ -11,7 +11,6 @@
 require('dotenv').config();
 const express = require('express');
 const compression = require('compression');
-const { Pool } = require('pg');
 const { aplicarSeguridad, leerCuerpo, crearRequireAuth } = require('./_security');
 const { aplicarAlcance } = require('./_alcance');
 const { sqlCandidatos, COLS_CANDIDATO, CONDICIONES, SQL_RETANQUEO } = require('./_generacion_candidatos');
@@ -26,9 +25,7 @@ aplicarAlcance(app, [
   { ruta: '/health', modulos: ['*'], libre: true },
 ]);
 
-const pgPool = process.env.DATABASE_URL
-  ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 3 })
-  : null;
+const pgPool = require('./_db').pool;   // pool único compartido (ver _db.js)
 if (pgPool) pgPool.on('error', (err) => console.error('⚠️ pgPool (generacion) error en cliente idle:', err.message));
 
 const sinBD = (res) => res.status(500).json({ success: false, message: 'Base de datos no configurada.' });

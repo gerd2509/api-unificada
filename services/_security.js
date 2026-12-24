@@ -9,7 +9,6 @@ const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const jwt = require('jsonwebtoken');
-const { Pool } = require('pg');
 const { usarPool, modulosDe, limpiarAlcance, esJefaturaRealzza } = require('./_alcance');
 
 // Firma los tokens de sesión (JWT) y los de servicio (llamadas internas entre
@@ -162,9 +161,7 @@ function firmarTokenServicio() {
 // iniciar sesión. Así, desactivar a alguien, cambiarle el rol o la contraseña corta o
 // actualiza sus sesiones abiertas en segundos.
 // ─────────────────────────────────────────────────────────────────────────────
-const poolSesion = process.env.DATABASE_URL
-  ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 2 })
-  : null;
+const poolSesion = require('./_db').pool;   // pool único compartido (ver _db.js)
 if (poolSesion) poolSesion.on('error', (e) => console.error('⚠️ pool de sesión:', e.message));
 usarPool(poolSesion);
 const SESION_TTL_MS = 30 * 1000;

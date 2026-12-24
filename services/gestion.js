@@ -9,7 +9,6 @@
 require('dotenv').config();
 const express = require('express');
 const compression = require('compression');
-const { Pool } = require('pg');
 const { aplicarSeguridad, leerCuerpo, esFotoNueva, esRutaFoto, esDestinoPush, crearRequireAuth, firmarTokenServicio, aplicarReglas, bloquearRegistroNocturno } = require('./_security');
 const { aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede, cuerpoDeSuEquipo, tiendasDeJefatura } = require('./_alcance');
 const ruge = require('./_ruge');
@@ -122,9 +121,7 @@ aplicarAlcance(app, [
 // JWT válido en todas sus rutas salvo login.
 const TOKEN_SERVICIO = firmarTokenServicio();
 
-const pgPool = process.env.DATABASE_URL
-  ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } })
-  : null;
+const pgPool = require('./_db').pool;   // pool único compartido (ver _db.js)
 // Sin este listener, un cliente IDLE del pool al que Supabase le corta la conexión dispara
 // un 'error' no manejado que TUMBA TODO EL PROCESO (ver mismo fix en services/ventas.js).
 if (pgPool) pgPool.on('error', (err) => console.error('⚠️ pgPool (gestion) error en cliente idle:', err.message));

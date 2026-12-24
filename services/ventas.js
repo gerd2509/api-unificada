@@ -19,7 +19,6 @@ const express = require('express');
 const compression = require('compression');
 const multer = require('multer');
 const XLSX = require('xlsx');
-const { Pool } = require('pg');
 const { AsyncLocalStorage } = require('async_hooks');
 const { aplicarSeguridad, leerCuerpo, esFotoNueva, esRutaFoto, crearRequireAuth, aplicarReglas } = require('./_security');
 const { aplicarAlcance, filaPropia, cuerpoDeSuSede, carteraBD, compradoresBD, anioMes, normSede: claveSede, normDni } = require('./_alcance');
@@ -115,9 +114,7 @@ aplicarAlcance(app, [
 ]);
 
 // 🐘 PostgreSQL (Neon) — misma cadena que el monolito (variable DATABASE_URL).
-const pgPool = process.env.DATABASE_URL
-  ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } })
-  : null;
+const pgPool = require('./_db').pool;   // pool único compartido (ver _db.js)
 // Sin este listener, un cliente IDLE del pool al que Supabase le corta la conexión (muy
 // normal, pasa solo) dispara un 'error' no manejado que TUMBA TODO EL PROCESO (Node trata
 // un 'error' de EventEmitter sin listener como excepción no capturada) — se llevaba de paso

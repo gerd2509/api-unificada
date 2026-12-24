@@ -2,7 +2,6 @@ require('dotenv').config();
 const express = require('express');
 const { google } = require('googleapis');
 const compression = require('compression');
-const { Pool } = require('pg');
 const multer = require('multer');
 const XLSX = require('xlsx');
 const bcrypt = require('bcryptjs');
@@ -91,9 +90,7 @@ aplicarAlcance(app, [
 
 // 🐘 PostgreSQL (Neon) — para el formulario de registro de gestión.
 // La cadena vive en la variable de entorno DATABASE_URL (nunca en el código).
-const pgPool = process.env.DATABASE_URL
-  ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } })
-  : null;
+const pgPool = require('./_db').pool;   // pool único compartido (ver _db.js)
 // Sin este listener, un cliente IDLE del pool al que Supabase le corta la conexión dispara
 // un 'error' no manejado que TUMBA TODO EL PROCESO (ver mismo fix en services/ventas.js).
 if (pgPool) pgPool.on('error', (err) => console.error('⚠️ pgPool (sheets) error en cliente idle:', err.message));

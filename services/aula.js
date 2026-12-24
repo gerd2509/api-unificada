@@ -10,7 +10,6 @@ require('dotenv').config();
 const express = require('express');
 const compression = require('compression');
 const multer = require('multer');
-const { Pool } = require('pg');
 const { aplicarSeguridad, leerCuerpo, crearRequireAuth, aplicarReglas } = require('./_security');
 const { aplicarAlcance, forzar } = require('./_alcance');
 
@@ -42,9 +41,7 @@ aplicarAlcance(app, [
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 40 * 1024 * 1024 } });
 
-const pgPool = process.env.DATABASE_URL
-  ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } })
-  : null;
+const pgPool = require('./_db').pool;   // pool único compartido (ver _db.js)
 // Sin este listener, un cliente IDLE del pool al que Supabase le corta la conexión dispara
 // un 'error' no manejado que TUMBA TODO EL PROCESO (ver mismo fix en services/ventas.js).
 if (pgPool) pgPool.on('error', (err) => console.error('⚠️ pgPool (aula) error en cliente idle:', err.message));
