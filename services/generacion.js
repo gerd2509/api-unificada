@@ -14,6 +14,7 @@ const compression = require('compression');
 const { Pool } = require('pg');
 const { aplicarSeguridad, leerCuerpo, crearRequireAuth } = require('./_security');
 const { aplicarAlcance } = require('./_alcance');
+const { sqlCandidatos, COLS_CANDIDATO, CONDICIONES, SQL_RETANQUEO } = require('./_generacion_candidatos');
 
 const app = express();
 app.use(compression());
@@ -108,8 +109,67 @@ async function ensureSchema() {
       cargado_por    TEXT,
       creado_en      TIMESTAMPTZ NOT NULL DEFAULT now()
     );
+    -- Paso 2 (candidatos): tablas fijas que antes vivían en la hoja FL del Excel.
+    CREATE TABLE IF NOT EXISTS generacion_locales (
+      local       TEXT PRIMARY KEY,
+      sede        TEXT,
+      filtro_bds  BOOLEAN NOT NULL DEFAULT true
+    );
+    CREATE TABLE IF NOT EXISTS generacion_microzonas (
+      microzona   TEXT PRIMARY KEY,
+      zona        TEXT,
+      atendida    BOOLEAN NOT NULL DEFAULT false,
+      dormidos    BOOLEAN NOT NULL DEFAULT false
+    );
+    CREATE TABLE IF NOT EXISTS generacion_candidatos (
+      generacion_id     BIGINT NOT NULL REFERENCES generacion_base(id) ON DELETE CASCADE,
+      dni               TEXT NOT NULL,
+      cuotas_adeuda     INTEGER,
+      cuotas_pagadas    INTEGER,
+      ultima_fecha_pago DATE,
+      dias              INTEGER,
+      atraso_max        INTEGER,
+      ult_estado        TEXT,
+      vivienda          TEXT,
+      microzona         TEXT,
+      tipo_cliente      TEXT,
+      vcto_prox         DATE,
+      atraso_ult_cv     INTEGER,
+      rango             SMALLINT,
+      vigencia          TEXT,
+      c_adeuda BOOLEAN, c_dias BOOLEAN, c_atraso BOOLEAN, c_estado BOOLEAN, c_vivienda BOOLEAN,
+      c_atencion BOOLEAN, c_pagadas BOOLEAN, c_tipo BOOLEAN, c_vcto BOOLEAN, c_rango BOOLEAN,
+      dormido           BOOLEAN,
+      retanqueo         BOOLEAN NOT NULL DEFAULT false,
+      entra             BOOLEAN NOT NULL DEFAULT false,
+      motivo            TEXT,
+      PRIMARY KEY (generacion_id, dni)
+    );
+    ALTER TABLE generacion_base ADD COLUMN IF NOT EXISTS candidatos_en TIMESTAMPTZ;
   `);
+  await sembrarFijas();
   schemaListo = true;
+}
+
+// Primera vez: llena locales y microzonas con lo que tenía el Excel (hoja FL del
+// GeneradorBBDD 30.11.2026 y del FILTRADOR AFECTA). Luego se editan desde el módulo.
+async function sembrarFijas() {
+  const seed = require('./generacion-seed');
+  const { rows } = await pgPool.query(
+    `SELECT (SELECT COUNT(*) FROM generacion_locales)::int l, (SELECT COUNT(*) FROM generacion_microzonas)::int m`);
+  const c = rows[0] || {};
+  if (!c.l && seed.locales.length) {
+    await pgPool.query(
+      `INSERT INTO generacion_locales (local, sede, filtro_bds)
+       SELECT x->>'local', x->>'sede', (x->>'filtro_bds')::boolean FROM jsonb_array_elements($1::jsonb) x
+       ON CONFLICT (local) DO NOTHING`, [JSON.stringify(seed.locales)]);
+  }
+  if (!c.m && seed.microzonas.length) {
+    await pgPool.query(
+      `INSERT INTO generacion_microzonas (microzona, zona, atendida, dormidos)
+       SELECT x->>'microzona', x->>'zona', (x->>'atendida')::boolean, (x->>'dormidos')::boolean
+       FROM jsonb_array_elements($1::jsonb) x ON CONFLICT (microzona) DO NOTHING`, [JSON.stringify(seed.microzonas)]);
+  }
 }
 
 // Regla confirmada (23-dic-2026): de AFILIACIONES solo entran las APROBADAS con
@@ -179,7 +239,9 @@ app.get('/generaciones', async (_req, res) => {
              g.creado_por, g.creado_en,
              (SELECT COUNT(*)::int FROM generacion_afiliaciones a WHERE a.generacion_id = g.id) AS afiliaciones,
              (SELECT COUNT(*)::int FROM generacion_afiliaciones a WHERE a.generacion_id = g.id AND a.entra) AS afiliaciones_entran,
-             (SELECT COUNT(*)::int FROM generacion_masiva m WHERE m.generacion_id = g.id) AS masiva
+             (SELECT COUNT(*)::int FROM generacion_masiva m WHERE m.generacion_id = g.id) AS masiva,
+             (SELECT COUNT(*)::int FROM generacion_candidatos c WHERE c.generacion_id = g.id AND c.entra) AS candidatos,
+             g.candidatos_en
       FROM generacion_base g ORDER BY g.id DESC LIMIT 50`);
     res.json(rows);
   } catch (e) { console.error('❌ GET /generaciones:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
@@ -291,5 +353,121 @@ app.get('/generaciones/:id/resumen', async (req, res) => {
   } catch (e) { console.error('❌ GET /generaciones/:id/resumen:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
 });
 
+// ── Paso 2: candidatos ───────────────────────────────────────────────────────
+// Calcula (en Postgres) el Filtrador con la fecha de corte de la generación y lo guarda.
+// Retanqueo = pasa las 10 condiciones; FIN_MES suma además los dormidos.
+const MOTIVO_SQL = 'CASE ' + CONDICIONES.map(([c, t]) => `WHEN NOT ${c} THEN '${t}'`).join(' ') + ' END';
+
+app.post('/generaciones/:id/candidatos', async (req, res) => {
+  if (!pgPool) return sinBD(res);
+  const id = ent(req.params.id);
+  try {
+    await ensureSchema();
+    const g = await pgPool.query(`SELECT tipo, to_char(fecha_corte,'YYYY-MM-DD') corte FROM generacion_base WHERE id = $1`, [id]);
+    if (!g.rows.length) return res.status(404).json({ success: false, message: 'La generación no existe.' });
+    const { tipo, corte } = g.rows[0];
+    const entra = tipo === 'FIN_MES' ? `(${SQL_RETANQUEO} OR dormido)` : SQL_RETANQUEO;
+    const client = await pgPool.connect();
+    let n = 0;
+    try {
+      await client.query('BEGIN');
+      await client.query(`SET LOCAL statement_timeout = '90s'`);
+      await client.query('DELETE FROM generacion_candidatos WHERE generacion_id = $1', [id]);
+      const r = await client.query(`
+        INSERT INTO generacion_candidatos (generacion_id, ${COLS_CANDIDATO.join(', ')}, retanqueo, entra, motivo)
+        SELECT $2::bigint, x.*, ${SQL_RETANQUEO}, ${entra},
+               CASE WHEN ${entra} THEN NULL ELSE ${MOTIVO_SQL} END
+        FROM (${sqlCandidatos()}) x(${COLS_CANDIDATO.join(', ')})`, [corte, id]);
+      n = r.rowCount;
+      await client.query('UPDATE generacion_base SET candidatos_en = now(), actualizado_en = now() WHERE id = $1', [id]);
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+    res.json({ success: true, universo: n });
+  } catch (e) {
+    console.error('❌ POST /generaciones/:id/candidatos:', e);
+    res.status(500).json({ success: false, message: 'No se pudo calcular los candidatos.' });
+  }
+});
+
+app.get('/generaciones/:id/candidatos/resumen', async (req, res) => {
+  if (!pgPool) return sinBD(res);
+  const id = ent(req.params.id);
+  try {
+    await ensureSchema();
+    const [tot, mot, vig, gen] = await Promise.all([
+      pgPool.query(`SELECT COUNT(*)::int universo, COUNT(*) FILTER (WHERE entra)::int entran,
+                           COUNT(*) FILTER (WHERE retanqueo)::int retanqueo,
+                           COUNT(*) FILTER (WHERE dormido)::int dormidos,
+                           COUNT(*) FILTER (WHERE dormido AND NOT retanqueo)::int dormidos_extra
+                    FROM generacion_candidatos WHERE generacion_id = $1`, [id]),
+      pgPool.query(`SELECT motivo, COUNT(*)::int n FROM generacion_candidatos
+                    WHERE generacion_id = $1 AND NOT entra GROUP BY motivo ORDER BY n DESC`, [id]),
+      pgPool.query(`SELECT vigencia, COUNT(*)::int n FROM generacion_candidatos
+                    WHERE generacion_id = $1 AND entra GROUP BY vigencia ORDER BY n DESC`, [id]),
+      pgPool.query(`SELECT candidatos_en FROM generacion_base WHERE id = $1`, [id]),
+    ]);
+    res.json({ success: true, ...tot.rows[0], descartes: mot.rows, por_vigencia: vig.rows,
+      calculado_en: gen.rows[0]?.candidatos_en || null });
+  } catch (e) { console.error('❌ GET /generaciones/:id/candidatos/resumen:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+// Detalle para descargar: ?todos=1 trae también los descartados (con su motivo).
+app.get('/generaciones/:id/candidatos', async (req, res) => {
+  if (!pgPool) return sinBD(res);
+  const id = ent(req.params.id), todos = req.query.todos === '1';
+  try {
+    await ensureSchema();
+    const { rows } = await pgPool.query(`
+      SELECT dni, cuotas_adeuda, cuotas_pagadas, to_char(ultima_fecha_pago,'YYYY-MM-DD') ultima_fecha_pago, dias,
+             atraso_max, ult_estado, vivienda, microzona, tipo_cliente, to_char(vcto_prox,'YYYY-MM-DD') vcto_prox,
+             atraso_ult_cv, rango, vigencia, retanqueo, dormido, entra, motivo
+      FROM generacion_candidatos WHERE generacion_id = $1 ${todos ? '' : 'AND entra'}
+      ORDER BY dni LIMIT 80000`, [id]);
+    res.json(rows);
+  } catch (e) { console.error('❌ GET /generaciones/:id/candidatos:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+// ── Tablas fijas (editables) ─────────────────────────────────────────────────
+app.get('/config', async (_req, res) => {
+  if (!pgPool) return sinBD(res);
+  try {
+    await ensureSchema();
+    const [l, m] = await Promise.all([
+      pgPool.query('SELECT local, sede, filtro_bds FROM generacion_locales ORDER BY sede, local'),
+      pgPool.query('SELECT microzona, zona, atendida, dormidos FROM generacion_microzonas ORDER BY microzona'),
+    ]);
+    res.json({ success: true, locales: l.rows, microzonas: m.rows });
+  } catch (e) { console.error('❌ GET /config:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+app.put('/config/local', async (req, res) => {
+  if (!pgPool) return sinBD(res);
+  const local = txt(req.body?.local);
+  if (!local) return res.status(400).json({ success: false, message: 'Falta el local.' });
+  try {
+    await ensureSchema();
+    await pgPool.query(
+      `INSERT INTO generacion_locales (local, sede, filtro_bds) VALUES ($1,$2,$3)
+       ON CONFLICT (local) DO UPDATE SET filtro_bds = EXCLUDED.filtro_bds, sede = COALESCE(EXCLUDED.sede, generacion_locales.sede)`,
+      [local, txt(req.body?.sede), req.body?.filtro_bds !== false]);
+    res.json({ success: true });
+  } catch (e) { console.error('❌ PUT /config/local:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+app.put('/config/microzona', async (req, res) => {
+  if (!pgPool) return sinBD(res);
+  const mz = txt(req.body?.microzona);
+  if (!mz) return res.status(400).json({ success: false, message: 'Falta la microzona.' });
+  try {
+    await ensureSchema();
+    await pgPool.query(
+      `INSERT INTO generacion_microzonas (microzona, zona, atendida, dormidos) VALUES ($1,$2,$3,$4)
+       ON CONFLICT (microzona) DO UPDATE SET atendida = EXCLUDED.atendida, dormidos = EXCLUDED.dormidos,
+         zona = COALESCE(EXCLUDED.zona, generacion_microzonas.zona)`,
+      [mz, txt(req.body?.zona), req.body?.atendida === true, req.body?.dormidos === true]);
+    res.json({ success: true });
+  } catch (e) { console.error('❌ PUT /config/microzona:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
 module.exports = app;
-module.exports._test = { norm, dni, entraAfiliacion, objetosDe, MAPEO };
+module.exports._test = { norm, dni, entraAfiliacion, objetosDe, MAPEO, MOTIVO_SQL };

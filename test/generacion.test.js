@@ -9,6 +9,7 @@ class Pool {
   async query(q, p) {
     if (/FROM usuarios WHERE lower\(usuario\)/.test(q)) return { rows: [{ id: 1, activo: true, debe_cambiar_password: false, password_cambiada_en: null, ...U }] };
     if (/SELECT id FROM generacion_base WHERE id/.test(q)) return { rows: [{ id: p[0] }] };
+    if (/SELECT tipo, to_char\(fecha_corte/.test(q)) return { rows: [{ tipo: 'QUINCENA', corte: '2026-11-30' }] };
     if (/INSERT INTO generacion_/.test(q)) ins.push({ q, p });
     return { rows: [], rowCount: 1 };
   }
@@ -40,6 +41,8 @@ const s = app.listen(0, async () => {
   for (const [n, u] of [['gerente general', { rol: 'gerente', sede: 'todas', modulos: ['carga-ventas', 'generacion-base'] }], ['vendedor', { rol: 'vendedor', sede: 'realzzachiclayo', modulos: ['mi-panel'] }]]) {
     U = { usuario: 'u', nombre: 'X', ...u };
     ok(n + ': no ve generaciones', await go('GET', '/generacion/generaciones') === 403);
+    ok(n + ': no calcula candidatos', await go('POST', '/generacion/generaciones/1/candidatos') === 403);
+    ok(n + ': no edita microzonas', await go('PUT', '/generacion/config/microzona', { microzona: 'X', atendida: true }) === 403);
     ok(n + ': no sube archivos', await go('POST', '/generacion/generaciones/1/archivo/afiliaciones/lote', lote) === 403);
   }
   U = { usuario: 'admin', nombre: 'ADMIN', rol: 'admin', sede: 'todas', modulos: null };
@@ -47,6 +50,13 @@ const s = app.listen(0, async () => {
   const n0 = ins.length;
   ok('admin: sube afiliaciones', await go('POST', '/generacion/generaciones/1/archivo/afiliaciones/lote', lote) === 200);
   ok('admin: se insertó la fila', ins.length === n0 + 1 && ins[ins.length - 1].p[1] === '11112222');
+  ok('admin: calcula candidatos', await go('POST', '/generacion/generaciones/1/candidatos') === 200);
+  const qc = ins.find(x => /INSERT INTO generacion_candidatos/.test(x.q));
+  ok('candidatos: corte y generación como parámetros', qc && qc.p[0] === '2026-11-30' && qc.p[1] === 1);
+  ok('candidatos: quincena = solo retanqueo (sin dormidos en entra)', qc && !/OR dormido\)/.test(qc.q));
+  ok('candidatos: motivo en orden', /WHEN NOT c_adeuda THEN 'Adeuda 3 o más cuotas'/.test(gen._test.MOTIVO_SQL));
+  ok('admin: ve tablas fijas', await go('GET', '/generacion/config') === 200);
+  ok('microzona sin nombre = 400', await go('PUT', '/generacion/config/microzona', {}) === 400);
   ok('archivo desconocido = 400', await go('POST', '/generacion/generaciones/1/archivo/otro/lote', lote) === 400);
   ok('tipo inválido = 400', await go('POST', '/generacion/generaciones', { tipo: 'X', periodo: '2027-01', fecha_corte: '2026-12-31' }) === 400);
   s.close();
