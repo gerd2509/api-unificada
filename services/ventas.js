@@ -392,20 +392,36 @@ function mapVentaRow(r) {
   ];
 }
 
-// Columnas EXTRA que trae el archivo (según sus cabeceras).
-function extrasDe(cabeceras) {
+// Cabeceras aceptadas de cada columna de VENTAS_COLS (mismo orden que mapVentaRow).
+const VENTAS_BASE_KEYS = [
+  ['CodigoCV', 'codigo_cv', 'CODIGOCV', 'Codigo CV'], ['DiaCV', 'dia_cv'], ['MesCV', 'mes_cv'],
+  ['AñoCV', 'AnioCV', 'AnoCV', 'anio_cv'], ['ClienteVenta', 'cliente_venta'], ['Sede', 'sede'],
+  ['MontoConsolidado', 'monto_consolidado'], ['CuotaInicial', 'cuota_inicial'], ['Productos', 'productos'],
+  ['Cuotas', 'cuotas'], ['DocIdentidad', 'doc_identidad'], ['EstadoVenta', 'estado_venta'], ['Entidad', 'entidad'],
+  ['Vendedor', 'vendedor'], ['TipoCredito', 'TipoVenta', 'tipo_credito'], ['EstadoTipoProducto', 'estado_tipo_producto'],
+  ['TipoCliente', 'tipo_cliente'], ['DiaAF', 'dia_af'], ['MesAF', 'mes_af'], ['AñoAF', 'AnioAF', 'AnoAF', 'anio_af'],
+];
+// Qué columnas escribe una carga, según las cabeceras del archivo: SOLO las que trae.
+// Si falta una (p. ej. DocIdentidad con otro nombre), se conserva lo que ya había en la BD
+// en vez de pisarlo con vacío (pasó el 24-dic-2026: 162 mil ventas quedaron sin DNI).
+function planDe(cabeceras) {
   const set = new Set(cabeceras);
-  return VENTAS_EXTRA.filter(([, , , keys]) => keys.some(k => set.has(k)));
+  return {
+    idx: VENTAS_BASE_KEYS.map((keys, i) => (i === 0 || keys.some(k => set.has(k)) ? i : -1)).filter(i => i >= 0),
+    extras: VENTAS_EXTRA.filter(([, , , keys]) => keys.some(k => set.has(k))),
+  };
 }
-// Fila base + valores de las columnas EXTRA presentes (mismo orden que `extras`).
-function mapVentaRowExt(r, extras) {
+// Valores de la fila en el orden del plan (columnas base presentes + EXTRA presentes).
+function mapVentaRowExt(r, plan) {
   const base = mapVentaRow(r);
-  if (!base || !extras.length) return base;
-  return base.concat(extras.map(([, , conv, keys]) => conv(pickCol(r, ...keys))));
+  if (!base) return null;
+  return plan.idx.map(i => base[i]).concat(plan.extras.map(([, , conv, keys]) => conv(pickCol(r, ...keys))));
 }
+// Columnas BASE que faltan en el archivo (para avisar en la respuesta).
+const faltantesDe = (plan) => VENTAS_COLS.filter((_, i) => !plan.idx.includes(i));
 
-async function upsertVentasChunk(client, chunk, extras = []) {
-  const cols = VENTAS_COLS.concat(extras.map(e => e[0]));
+async function upsertVentasChunk(client, chunk, plan) {
+  const cols = plan.idx.map(i => VENTAS_COLS[i]).concat(plan.extras.map(e => e[0]));
   const set = cols.slice(1).map(c => `${c} = EXCLUDED.${c}`).join(', ') + ', updated_at = now()';
   const params = [];
   const tuples = chunk.map((row, i) => {
@@ -436,10 +452,10 @@ app.post('/ventas/import', upload.single('archivo'), async (req, res) => {
 
     // Dedupe por codigo_cv (la última ocurrencia gana). Evita el error de Postgres
     // "ON CONFLICT DO UPDATE cannot affect row a second time".
-    const extras = extrasDe(raw.length ? Object.keys(raw[0]) : []);
+    const plan = planDe(raw.length ? Object.keys(raw[0]) : []);
     const byCode = new Map();
     for (const r of raw) {
-      const m = mapVentaRowExt(r, extras);
+      const m = mapVentaRowExt(r, plan);
       if (m) byCode.set(m[0], m);
     }
     const rows = Array.from(byCode.values());
@@ -454,7 +470,7 @@ app.post('/ventas/import', upload.single('archivo'), async (req, res) => {
       await client.query('BEGIN');
       const CHUNK = 1000;
       for (let i = 0; i < rows.length; i += CHUNK) {
-        const r = await upsertVentasChunk(client, rows.slice(i, i + CHUNK), extras);
+        const r = await upsertVentasChunk(client, rows.slice(i, i + CHUNK), plan);
         insertados += r.inserted;
         actualizados += r.updated;
       }
@@ -502,9 +518,9 @@ app.post('/ventas/import/lote', async (req, res) => {
   const lote = filasDeLote(req.body);
   if (!lote) return res.status(400).json({ success: false, message: `Bloque inválido (máximo ${LOTE_MAX} filas).` });
   try {
-    const extras = extrasDe(lote.headers);
+    const plan = planDe(lote.headers);
     const byCode = new Map();
-    for (const r of lote.objs) { const m = mapVentaRowExt(r, extras); if (m) byCode.set(m[0], m); }
+    for (const r of lote.objs) { const m = mapVentaRowExt(r, plan); if (m) byCode.set(m[0], m); }
     const rows = Array.from(byCode.values());
     if (!rows.length) return res.json({ success: true, filas: 0, insertados: 0, actualizados: 0 });
     await ensureVentasSchema();
@@ -513,12 +529,12 @@ app.post('/ventas/import/lote', async (req, res) => {
     try {
       await client.query('BEGIN');
       for (let i = 0; i < rows.length; i += 1000) {
-        const r = await upsertVentasChunk(client, rows.slice(i, i + 1000), extras);
+        const r = await upsertVentasChunk(client, rows.slice(i, i + 1000), plan);
         insertados += r.inserted; actualizados += r.updated;
       }
       await client.query('COMMIT');
     } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
-    res.json({ success: true, filas: rows.length, insertados, actualizados, extras: extras.length });
+    res.json({ success: true, filas: rows.length, insertados, actualizados, extras: plan.extras.length, faltan: faltantesDe(plan) });
   } catch (e) {
     console.error('❌ POST /ventas/import/lote:', e);
     res.status(500).json({ success: false, message: 'No se pudo guardar un bloque de ventas.' });

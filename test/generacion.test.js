@@ -1,0 +1,55 @@
+// Generación de Base: solo el administrador entra; reglas de AFILIACIONES y armado de filas.
+// BD FALSA (pg simulado): nada toca producción.
+const R = require('path').join(__dirname, '..') + '/'; const M = require('module');
+process.env.JWT_SECRET = 'prueba'; process.env.DATABASE_URL = 'postgres://falsa'; process.env.PUSH_SCHEDULER = 'off';
+let U = {}; const ins = [];
+class Pool {
+  on() {}
+  async connect() { return { query: this.query.bind(this), release() {} }; }
+  async query(q, p) {
+    if (/FROM usuarios WHERE lower\(usuario\)/.test(q)) return { rows: [{ id: 1, activo: true, debe_cambiar_password: false, password_cambiada_en: null, ...U }] };
+    if (/SELECT id FROM generacion_base WHERE id/.test(q)) return { rows: [{ id: p[0] }] };
+    if (/INSERT INTO generacion_/.test(q)) ins.push({ q, p });
+    return { rows: [], rowCount: 1 };
+  }
+}
+const L = M._load; M._load = function (n, ...a) { if (n === 'pg') return { Pool, Client: Pool }; if (n === 'dotenv') return { config() {} }; return L.call(this, n, ...a); };
+const rq = M.createRequire(R + 'server.js'); const sec = rq('./services/_security');
+const gen = rq('./services/generacion'); const app = rq('express')(); app.use('/generacion', gen);
+const { dni, entraAfiliacion, objetosDe, MAPEO } = gen._test;
+let mal = 0; const ok = (n, c, x = '') => { if (!c) mal++; console.log(c ? 'OK  ' : 'MAL ', n, x); };
+
+ok('dni: número sin 0 adelante', dni(1234567) === '01234567');
+ok('dni: texto con .0', dni('41234567.0') === '41234567');
+ok('dni: vacío', dni('') === null && dni(null) === null);
+ok('afiliación APROBADO+BOK entra', entraAfiliacion('APROBADO', 'BOK'));
+ok('afiliación APROBADO+NB entra', entraAfiliacion(' aprobado ', 'nb'));
+ok('afiliación APROBADO+BPE no entra', !entraAfiliacion('APROBADO', 'BPE'));
+ok('afiliación RECHAZADO+BOK no entra', !entraAfiliacion('RECHAZADO', 'BOK'));
+const o = objetosDe({ headers: [null, '', 'SEDE', 'ESTADO', 'DNI', 'BANCARIZACIÓN'], rows: [['FECHA', 'x', 'RELENOR X', 'APROBADO', 1234567, 'NB']] });
+const f = MAPEO.afiliaciones.fila(o[0]);
+ok('afiliaciones: ignora columnas A:B sin cabecera', !('FECHA' in JSON.parse(f[f.length - 1])) && f[1] === 'RELENOR X');
+ok('afiliaciones: tilde en cabecera + entra', f[0] === '01234567' && f[3] === 'NB' && f[18] === true);
+const m = MAPEO.masiva.fila(objetosDe({ headers: ['DNI', 'EDAD', 'DIRECCION', 'DIRECCION'], rows: [[87654321, '45', null, 'CALLE 1']] })[0]);
+ok('masiva: edad numérica', m[0] === '87654321' && m[2] === 45);
+
+const s = app.listen(0, async () => {
+  const b = 'http://localhost:' + s.address().port;
+  const go = async (met, u, body) => { sec.invalidarSesiones(); const r = await fetch(b + u, { method: met, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + sec.firmarToken({ usuario: U.usuario, rol: U.rol }) }, body: body ? JSON.stringify(body) : undefined }); return r.status; };
+  const lote = { headers: ['DNI', 'ESTADO', 'BANCARIZACION'], rows: [[11112222, 'APROBADO', 'BOK']], inicio: true };
+  for (const [n, u] of [['gerente general', { rol: 'gerente', sede: 'todas', modulos: ['carga-ventas', 'generacion-base'] }], ['vendedor', { rol: 'vendedor', sede: 'realzzachiclayo', modulos: ['mi-panel'] }]]) {
+    U = { usuario: 'u', nombre: 'X', ...u };
+    ok(n + ': no ve generaciones', await go('GET', '/generacion/generaciones') === 403);
+    ok(n + ': no sube archivos', await go('POST', '/generacion/generaciones/1/archivo/afiliaciones/lote', lote) === 403);
+  }
+  U = { usuario: 'admin', nombre: 'ADMIN', rol: 'admin', sede: 'todas', modulos: null };
+  ok('admin: ve generaciones', await go('GET', '/generacion/generaciones') === 200);
+  const n0 = ins.length;
+  ok('admin: sube afiliaciones', await go('POST', '/generacion/generaciones/1/archivo/afiliaciones/lote', lote) === 200);
+  ok('admin: se insertó la fila', ins.length === n0 + 1 && ins[ins.length - 1].p[1] === '11112222');
+  ok('archivo desconocido = 400', await go('POST', '/generacion/generaciones/1/archivo/otro/lote', lote) === 400);
+  ok('tipo inválido = 400', await go('POST', '/generacion/generaciones', { tipo: 'X', periodo: '2027-01', fecha_corte: '2026-12-31' }) === 400);
+  s.close();
+  console.log(mal ? `MAL ${mal}` : 'TODO OK');
+  process.exit(mal ? 1 : 0);
+});

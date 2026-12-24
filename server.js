@@ -41,6 +41,7 @@ app.use('/sheets',  require('./services/sheets'));
 app.use('/ventas',  require('./services/ventas'));
 app.use('/gestion', require('./services/gestion'));
 app.use('/aula',    require('./services/aula'));
+app.use('/generacion', require('./services/generacion'));   // Generación de Base (solo admin)
 
 app.listen(PORT, () => {
   console.log(`✅ API unificada escuchando en http://localhost:${PORT}  (/sheets · /ventas · /gestion)`);
