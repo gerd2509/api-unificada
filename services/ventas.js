@@ -115,6 +115,7 @@ aplicarAlcance(app, [
 
 // 🐘 PostgreSQL (Neon) — misma cadena que el monolito (variable DATABASE_URL).
 const pgPool = require('./_db').pool;   // pool único compartido (ver _db.js)
+const { cvsCambiados } = require('./_cambios');   // reemplazar solo los CV que cambiaron (Disk IO)
 // Sin este listener, un cliente IDLE del pool al que Supabase le corta la conexión (muy
 // normal, pasa solo) dispara un 'error' no manejado que TUMBA TODO EL PROCESO (Node trata
 // un 'error' de EventEmitter sin listener como excepción no capturada) — se llevaba de paso
@@ -433,6 +434,14 @@ function mapVentaRowExt(r, plan) {
 // Columnas BASE que faltan en el archivo (para avisar en la respuesta).
 const faltantesDe = (plan) => VENTAS_COLS.filter((_, i) => !plan.idx.includes(i));
 
+// Como las cargas ya no tocan las filas iguales, la "última actualización" es la más
+// reciente entre la última fila cambiada y la última carga registrada.
+function masReciente(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  return new Date(a) >= new Date(b) ? a : b;
+}
+
 async function upsertVentasChunk(client, chunk, plan) {
   const cols = plan.idx.map(i => VENTAS_COLS[i]).concat(plan.extras.map(e => e[0]));
   const set = cols.slice(1).map(c => `${c} = EXCLUDED.${c}`).join(', ') + ', updated_at = now()';
@@ -442,13 +451,18 @@ async function upsertVentasChunk(client, chunk, plan) {
     params.push(...row);
     return '(' + cols.map((_, j) => `$${base + j + 1}`).join(',') + ')';
   });
+  // Solo reescribe la fila si algún dato cambió: re-subir AFECTACIONES entero ya no
+  // reescribe las ~100k ventas (eso agotaba el Disk IO de Supabase).
+  const viejas = cols.slice(1).map(c => `ventas.${c}`).join(', ');
+  const nuevas = cols.slice(1).map(c => `EXCLUDED.${c}`).join(', ');
   const sql = `INSERT INTO ventas (${cols.join(',')}) VALUES ${tuples.join(',')}
     ON CONFLICT (codigo_cv) DO UPDATE SET ${set}
+    WHERE ROW(${viejas}) IS DISTINCT FROM ROW(${nuevas})
     RETURNING (xmax = 0) AS inserted`;
   const { rows } = await client.query(sql, params);
   let inserted = 0;
   for (const r of rows) if (r.inserted) inserted++;
-  return { inserted, updated: rows.length - inserted };
+  return { inserted, updated: rows.length - inserted, sinCambios: chunk.length - rows.length };
 }
 
 app.post('/ventas/import', upload.single('archivo'), async (req, res) => {
@@ -478,7 +492,7 @@ app.post('/ventas/import', upload.single('archivo'), async (req, res) => {
 
     await ensureVentasSchema();
     const client = await pgPool.connect();
-    let insertados = 0, actualizados = 0;
+    let insertados = 0, actualizados = 0, sinCambios = 0;
     try {
       await client.query('BEGIN');
       const CHUNK = 1000;
@@ -486,6 +500,7 @@ app.post('/ventas/import', upload.single('archivo'), async (req, res) => {
         const r = await upsertVentasChunk(client, rows.slice(i, i + CHUNK), plan);
         insertados += r.inserted;
         actualizados += r.updated;
+        sinCambios += r.sinCambios;
       }
       await client.query(
         `INSERT INTO ventas_cargas (cargado_por, archivo, filas, insertados, actualizados)
@@ -500,7 +515,7 @@ app.post('/ventas/import', upload.single('archivo'), async (req, res) => {
       client.release();
     }
 
-    res.json({ success: true, filas: rows.length, insertados, actualizados, updated_at: new Date().toISOString() });
+    res.json({ success: true, filas: rows.length, insertados, actualizados, sin_cambios: sinCambios, updated_at: new Date().toISOString() });
   } catch (error) {
     console.error('❌ Error en POST /ventas/import:', error);
     res.status(500).json({ success: false, message: 'No se pudo importar el archivo de ventas.' });
@@ -538,16 +553,16 @@ app.post('/ventas/import/lote', async (req, res) => {
     if (!rows.length) return res.json({ success: true, filas: 0, insertados: 0, actualizados: 0 });
     await ensureVentasSchema();
     const client = await pgPool.connect();
-    let insertados = 0, actualizados = 0;
+    let insertados = 0, actualizados = 0, sinCambios = 0;
     try {
       await client.query('BEGIN');
       for (let i = 0; i < rows.length; i += 1000) {
         const r = await upsertVentasChunk(client, rows.slice(i, i + 1000), plan);
-        insertados += r.inserted; actualizados += r.updated;
+        insertados += r.inserted; actualizados += r.updated; sinCambios += r.sinCambios;
       }
       await client.query('COMMIT');
     } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
-    res.json({ success: true, filas: rows.length, insertados, actualizados, extras: plan.extras.length, faltan: faltantesDe(plan) });
+    res.json({ success: true, filas: rows.length, insertados, actualizados, sin_cambios: sinCambios, extras: plan.extras.length, faltan: faltantesDe(plan) });
   } catch (e) {
     console.error('❌ POST /ventas/import/lote:', e);
     res.status(500).json({ success: false, message: 'No se pudo guardar un bloque de ventas.' });
@@ -576,6 +591,8 @@ app.post('/ventas/import/fin', async (req, res) => {
 // Un CodigoCV tiene varias cuotas → carga = REEMPLAZO por CodigoCV (como el margen). El
 // navegador agrupa las filas para que todas las cuotas de un CodigoCV vayan en el mismo bloque.
 // ─────────────────────────────────────────────────────────────────────────────
+// Tipo de cada columna de PC_COLS para comparar con lo guardado (ver _cambios.js).
+const PC_TIPOS = ['int', 'int', 'num', 'num', 'num', 'date', 'num', 'date', 'text'];
 const PC_COLS = ['codigo_cv', 'numero', 'capital', 'interes', 'monto_cuota', 'vencimiento',
   'monto_pagado', 'fecha_pago', 'estado_tipo_producto'];
 let pcSchemaLista = false;
@@ -634,13 +651,21 @@ app.post('/primeras-cuotas/import/lote', async (req, res) => {
     const codigos = Array.from(new Set(rows.map(r => r[0])));
     await ensurePrimerasCuotasSchema();
     const client = await pgPool.connect();
-    let reemplazados = 0;
+    let reemplazados = 0, sinCambios = 0;
     try {
       await client.query('BEGIN');
-      const del = await client.query('DELETE FROM primeras_cuotas WHERE codigo_cv = ANY($1::bigint[])', [codigos]);
-      reemplazados = del.rowCount;
-      for (let i = 0; i < rows.length; i += 5000) {   // 9 cols × 5000 = 45k parámetros (< 65535)
-        const chunk = rows.slice(i, i + 5000), params = [];
+      // Solo se reemplazan los CV cuyas cuotas cambiaron (re-subir el mismo archivo ya no
+      // borra y reinserta todo: eso gastaba el Disk IO de Supabase).
+      const cambian = await cvsCambiados(client, 'primeras_cuotas', PC_COLS, PC_TIPOS, rows);
+      const cvCambian = codigos.filter(cv => cambian.has(String(cv)));
+      sinCambios = codigos.length - cvCambian.length;
+      const aEscribir = rows.filter(r => cambian.has(String(r[0])));
+      if (cvCambian.length) {
+        const del = await client.query('DELETE FROM primeras_cuotas WHERE codigo_cv = ANY($1::bigint[])', [cvCambian]);
+        reemplazados = del.rowCount;
+      }
+      for (let i = 0; i < aEscribir.length; i += 5000) {   // 9 cols × 5000 = 45k parámetros (< 65535)
+        const chunk = aEscribir.slice(i, i + 5000), params = [];
         const tuples = chunk.map((row, k) => {
           params.push(...row);
           return '(' + PC_COLS.map((_, j) => `$${k * PC_COLS.length + j + 1}`).join(',') + ')';
@@ -649,7 +674,7 @@ app.post('/primeras-cuotas/import/lote', async (req, res) => {
       }
       await client.query('COMMIT');
     } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
-    res.json({ success: true, filas: rows.length, codigos: codigos.length, reemplazados });
+    res.json({ success: true, filas: rows.length, codigos: codigos.length, reemplazados, sin_cambios: sinCambios });
   } catch (e) {
     console.error('❌ POST /primeras-cuotas/import/lote:', e);
     res.status(500).json({ success: false, message: 'No se pudo guardar un bloque de primeras cuotas.' });
@@ -693,7 +718,7 @@ app.get('/ventas/estado', async (req, res) => {
     const { rows: cargas } = await pgPool.query(
       'SELECT cargado_por, archivo, filas, insertados, actualizados, creado_en FROM ventas_cargas ORDER BY id DESC LIMIT 1'
     );
-    res.json({ success: true, total: rows[0].total, updated_at: rows[0].updated_at, ultimaCarga: cargas[0] || null });
+    res.json({ success: true, total: rows[0].total, updated_at: masReciente(rows[0].updated_at, cargas[0] && cargas[0].creado_en), ultimaCarga: cargas[0] || null });
   } catch (error) {
     console.error('❌ Error en GET /ventas/estado:', error);
     res.status(500).json({ success: false, message: 'No se pudo obtener el estado de ventas.' });
@@ -1000,13 +1025,17 @@ async function upsertCanalChunk(client, c, chunk) {
     params.push(...row);
     return '(' + c.cols.map((_, j) => `$${base + j + 1}`).join(',') + ')';
   });
+  // Igual que ventas: no reescribe las filas que llegan idénticas.
+  const viejas = c.cols.slice(1).map(k => `${c.tabla}.${k}`).join(', ');
+  const nuevas = c.cols.slice(1).map(k => `EXCLUDED.${k}`).join(', ');
   const sql = `INSERT INTO ${c.tabla} (${c.cols.join(',')}) VALUES ${tuples.join(',')}
     ON CONFLICT (codigo_cv) DO UPDATE SET ${c.set}
+    WHERE ROW(${viejas}) IS DISTINCT FROM ROW(${nuevas})
     RETURNING (xmax = 0) AS inserted`;
   const { rows } = await client.query(sql, params);
   let inserted = 0;
   for (const r of rows) if (r.inserted) inserted++;
-  return { inserted, updated: rows.length - inserted };
+  return { inserted, updated: rows.length - inserted, sinCambios: chunk.length - rows.length };
 }
 
 function registrarCanal(canal, ruta) {
@@ -1056,7 +1085,7 @@ function registrarCanal(canal, ruta) {
       const { rows: cargas } = await pgPool.query(
         `SELECT cargado_por, archivo, filas, insertados, actualizados, creado_en FROM ${c.cargas} ORDER BY id DESC LIMIT 1`
       );
-      res.json({ success: true, total: rows[0].total, updated_at: rows[0].updated_at, ultimaCarga: cargas[0] || null });
+      res.json({ success: true, total: rows[0].total, updated_at: masReciente(rows[0].updated_at, cargas[0] && cargas[0].creado_en), ultimaCarga: cargas[0] || null });
     } catch (error) {
       console.error(`❌ Error en GET /${ruta}/estado:`, error);
       res.status(500).json({ success: false, message: 'No se pudo obtener el estado.' });
@@ -1366,12 +1395,16 @@ app.post('/ventas-call/consolidar', async (req, res) => {
     // sin_derivacion se CONGELA en la 1ª consolidación (el estado original manda: la
     // edición manual no crea derivación, así que no debe cambiarlo al re-consolidar).
     const mantener = new Set(['sin_derivacion']);
-    const setUpd = cols.filter(c => c !== 'codigo_cv').map(c =>
+    const valorNuevo = (c) =>
       mantener.has(c)
-        ? `${c} = ventas_call.${c}`
+        ? `ventas_call.${c}`
         : preservar.has(c)
-          ? `${c} = COALESCE(NULLIF(ventas_call.${c}, ''), EXCLUDED.${c})`
-          : `${c} = EXCLUDED.${c}`).join(', ');
+          ? `COALESCE(NULLIF(ventas_call.${c}, ''), EXCLUDED.${c})`
+          : `EXCLUDED.${c}`;
+    const colsUpd = cols.filter(c => c !== 'codigo_cv');
+    const setUpd = colsUpd.map(c => `${c} = ${valorNuevo(c)}`).join(', ');
+    // Re-consolidar ya no reescribe las filas que quedarían iguales (ahorra Disk IO).
+    const siCambia = `ROW(${colsUpd.map(c => `ventas_call.${c}`).join(', ')}) IS DISTINCT FROM ROW(${colsUpd.map(valorNuevo).join(', ')})`;
     const { rows } = await pgPool.query(`
       WITH ${MAPA_SQL}
       INSERT INTO ventas_call (${cols.join(', ')})
@@ -1390,6 +1423,7 @@ app.post('/ventas-call/consolidar', async (req, res) => {
       FROM ventas v ${DERIV_LATERAL}
       WHERE ${cond.join(' AND ')}
       ON CONFLICT (codigo_cv) DO UPDATE SET ${setUpd}, updated_at = now()
+      WHERE ${siCambia}
       RETURNING (xmax = 0) AS inserted`, params);
     let insertados = 0; for (const r of rows) if (r.inserted) insertados++;
     res.json({ success: true, total: rows.length, insertados, actualizados: rows.length - insertados });
@@ -3201,6 +3235,9 @@ const MARGEN_COLS = [
   'codigo_cv', 'fecha', 'cliente', 'producto', 'marca', 'linea_producto',
   'cantidad', 'sede', 'linea_real', 'valor_venta', 'margen_total', 'tipo_producto', 'vendedor',
 ];
+// Tipo de cada columna de MARGEN_COLS para comparar con lo guardado (ver _cambios.js).
+const MARGEN_TIPOS = ['int', 'date', 'text', 'text', 'text', 'text',
+  'num', 'text', 'text', 'num', 'num', 'text', 'text'];
 
 let margenSchemaLista = false;
 async function ensureMargenSchema() {
@@ -3298,17 +3335,21 @@ async function procesarMargen(buffer, meta) {
   let reemplazados = 0;
   try {
     await client.query('BEGIN');
-    // Reemplazo por CodigoCV: borra los códigos presentes en el archivo…
-    for (let i = 0; i < codigos.length; i += 10000) {
-      const slice = codigos.slice(i, i + 10000);
+    // Reemplazo por CodigoCV, pero SOLO de los códigos que cambiaron: antes se borraban y
+    // reinsertaban los ~86k cada vez (agotaba el Disk IO de Supabase).
+    const cambian = await cvsCambiados(client, 'margen_ventas', MARGEN_COLS, MARGEN_TIPOS, rows);
+    const cvCambian = codigos.filter(cv => cambian.has(String(cv)));
+    for (let i = 0; i < cvCambian.length; i += 10000) {
+      const slice = cvCambian.slice(i, i + 10000);
       const del = await client.query('DELETE FROM margen_ventas WHERE codigo_cv = ANY($1::bigint[])', [slice]);
       reemplazados += del.rowCount;
     }
-    // …y reinserta todas las filas. Chunk grande (11 cols → hasta ~5957 por el límite de
-    // 65535 parámetros de Postgres) = muchos menos viajes a la BD.
+    // …y reinserta las filas de esos códigos. Chunk grande (13 cols → hasta ~5041 por el
+    // límite de 65535 parámetros de Postgres) = muchos menos viajes a la BD.
+    const aEscribir = rows.filter(r => cambian.has(String(r[0])));
     const CHUNK = 5000;
-    for (let i = 0; i < rows.length; i += CHUNK) {
-      await insertMargenChunk(client, rows.slice(i, i + CHUNK));
+    for (let i = 0; i < aEscribir.length; i += CHUNK) {
+      await insertMargenChunk(client, aEscribir.slice(i, i + CHUNK));
     }
     await client.query(
       `INSERT INTO margen_ventas_cargas (cargado_por, archivo, filas, codigos, reemplazados)
@@ -3427,8 +3468,20 @@ app.get('/margen-ventas', async (req, res) => {
 // devuelve hasta 50 coincidencias. ~38k productos → cargar todo en el front es inviable.
 let _productosCache = null, _productosTs = 0;
 let _productosCargando = null;   // una sola carga a la vez (varias búsquedas en frío)
+// La lista sale de un DISTINCT sobre las ~270k ventas (lee la tabla entera, ~7 s y mucho
+// Disk IO): se guarda 6 h y, si ya hay una lista vieja, se sigue usando mientras se
+// refresca en segundo plano (nadie espera y no se repite la consulta en paralelo).
+const PRODUCTOS_TTL = 6 * 3600000;
 async function listaProductos() {
-  if (_productosCache && Date.now() - _productosTs < 3600000) return _productosCache;
+  if (_productosCache && Date.now() - _productosTs < PRODUCTOS_TTL) return _productosCache;
+  if (_productosCache) {
+    if (!_productosCargando) {
+      _productosCargando = cargarListaProductos()
+        .catch(e => { console.error('⚠️ productos (refrescando):', e.message); return _productosCache; })
+        .finally(() => { _productosCargando = null; });
+    }
+    return _productosCache;
+  }
   if (_productosCargando) return _productosCargando;
   _productosCargando = cargarListaProductos().finally(() => { _productosCargando = null; });
   return _productosCargando;
@@ -3447,7 +3500,7 @@ app.get('/productos', async (req, res) => {
     // Lista en memoria fría (tras un despliegue o cada hora): en vez de hacer esperar al
     // usuario a que baje la lista completa (~16 s), se responde ESTA búsqueda en SQL (50
     // filas) y la lista completa se calienta en segundo plano para las siguientes.
-    const fria = !(_productosCache && Date.now() - _productosTs < 3600000);
+    const fria = !_productosCache;   // vieja pero existente: se usa y se refresca aparte
     if (fria) {
       listaProductos().catch(e => console.error('⚠️ productos (calentando):', e.message));
       const like = `%${q.replace(/[%_\\]/g, m => '\\' + m)}%`;

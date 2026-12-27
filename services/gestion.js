@@ -2391,9 +2391,16 @@ app.put('/cartera-piso/:anio/:mes', async (req, res) => {
     await ensureCarteraPisoSchema();
     const t = (v) => { const s = String(v ?? '').trim(); return s || null; };
     await client.query('BEGIN');
-    await client.query('DELETE FROM cartera_piso_cli WHERE anio = $1 AND mes = $2', [anio, mes]);
+    // Si se vuelve a guardar la MISMA cartera, no se borra y reinserta todo (ahorra Disk IO
+    // de Supabase): solo se actualiza la cabecera del mes.
+    const nuevas = clientes.map(c => [t(c.dni), t(c.asesor), t(c.sede), t(c.tipoCliente), t(c.telefonos)].join('\u0001'));
+    const { rows: previas } = await client.query(
+      `SELECT dni, asesor, sede, tipo_cliente, telefonos FROM cartera_piso_cli WHERE anio = $1 AND mes = $2 ORDER BY id`, [anio, mes]);
+    const igual = previas.length === nuevas.length &&
+      previas.every((r, i) => [r.dni, r.asesor, r.sede, r.tipo_cliente, r.telefonos].join('\u0001') === nuevas[i]);
+    if (!igual) await client.query('DELETE FROM cartera_piso_cli WHERE anio = $1 AND mes = $2', [anio, mes]);
     const CHUNK = 2000;
-    for (let i = 0; i < clientes.length; i += CHUNK) {
+    for (let i = 0; !igual && i < clientes.length; i += CHUNK) {
       const ch = clientes.slice(i, i + CHUNK);
       await client.query(
         `INSERT INTO cartera_piso_cli (anio, mes, dni, asesor, sede, tipo_cliente, telefonos)
