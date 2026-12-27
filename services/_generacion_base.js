@@ -113,7 +113,9 @@ fi AS (
     COALESCE(c.vigencia, a.vigencia) AS vigencia,
     COALESCE(uv.cliente_venta, NULLIF(concat_ws(' ', a.datos->>'APELLIDO PATERNO', a.datos->>'APELLIDO MATERNO', a.datos->>'NOMBRES'), '')) AS nombre,
     COALESCE(uv.sede, a.sede) AS sede,
-    COALESCE(mz.zona, a.sede) AS zona,
+    -- Sin microzona (afiliaciones): la sede sin «SEDE»/«RELENOR»/«RETAIL» ni número → «LAMBAYEQUE».
+    COALESCE(mz.zona, NULLIF(btrim(regexp_replace(regexp_replace(upper(btrim(COALESCE(a.sede, uv.sede, ''))),
+      '^(SEDE[[:space:]]+)?((RELENOR|RETAIL)[[:space:]]+)?', ''), '[[:space:]]+[0-9]+$', '')), '')) AS zona,
     COALESCE(c.microzona, a.centro_poblado) AS microzona,
     COALESCE(uv.departamento, a.departamento) AS departamento,
     COALESCE(uv.provincia, a.provincia) AS provincia,

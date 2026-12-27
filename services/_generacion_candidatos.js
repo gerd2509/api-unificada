@@ -118,7 +118,10 @@ SELECT dni, adeuda, pagadas, ufp, dias, atraso_max, estado, vivienda, microzona,
        tipo = 'CLIENTE'                                                AS c_tipo,
        (adeuda = 0 OR (vprox IS NOT NULL AND vprox > $1::date))        AS c_vcto,
        COALESCE(rango BETWEEN 1 AND 5, false)                          AS c_rango,
-       (ufp IS NOT NULL AND dias > 365 AND dias <= 1460 AND vivienda = 'PROPIA'
+       -- Dormido = vigencia DORMIDO (no debe cuotas y >365 días sin pagar), rango 1-5 como el
+       -- retanqueo (en la base real nunca hay R-6 ni vigentes con deuda entre los dormidos).
+       (ufp IS NOT NULL AND adeuda = 0 AND dias > 365 AND dias <= 1460 AND vivienda = 'PROPIA'
+        AND COALESCE(rango BETWEEN 1 AND 5, false)
         AND microzona IN (SELECT microzona FROM mzd))                  AS dormido
 FROM base`;
 }

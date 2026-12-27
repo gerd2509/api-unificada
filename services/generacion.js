@@ -1,7 +1,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // generacion.js — Generación de Base (fin de mes + retanqueo quincenal). SOLO ADMIN.
 // Cada "generación" es una corrida (fin de mes o quincena) con sus propios archivos:
-//   · AFILIACIONES (export del sistema; entran APROBADO + bancarización BOK/NB)
+//   · AFILIACIONES (export del sistema; entran APROBADO + bancarización BOK/BJR/NB/BSD)
 //   · Consulta masiva (REPORTE_FINAL; entra toda)
 // AFECTACIONES (tabla ventas) y PRIMERAS CUOTAS (tabla primeras_cuotas) se cargan aparte
 // en Carga de Datos porque las usan otros módulos.
@@ -211,9 +211,9 @@ async function sembrarFijas() {
   }
 }
 
-// Regla confirmada (23-dic-2026): de AFILIACIONES solo entran las APROBADAS con
-// bancarización OK (BOK) o NO BANCARIZADO (NB).
-const BANCA_AFIL = ['BOK', 'NB'];
+// Regla (corregida 27-dic-2026): de AFILIACIONES entran las APROBADAS con bancarización
+// BOK, BJR, NB o BSD (quedan fuera BPE, BOB, BDD y lo que no esté aprobado).
+const BANCA_AFIL = ['BOK', 'BJR', 'NB', 'BSD'];
 const entraAfiliacion = (estado, banca) =>
   String(estado || '').trim().toUpperCase() === 'APROBADO' && BANCA_AFIL.includes(String(banca || '').trim().toUpperCase());
 
@@ -438,6 +438,10 @@ app.post('/generaciones/:id/candidatos', async (req, res) => {
       await client.query('BEGIN');
       await client.query(`SET LOCAL statement_timeout = '90s'`);
       await client.query('DELETE FROM generacion_candidatos WHERE generacion_id = $1', [id]);
+      // Las afiliaciones ya subidas se vuelven a evaluar con la regla vigente (no hay que resubirlas).
+      await client.query(`UPDATE generacion_afiliaciones
+        SET entra = (upper(btrim(COALESCE(estado,''))) = 'APROBADO' AND upper(btrim(COALESCE(bancarizacion,''))) = ANY($2::text[]))
+        WHERE generacion_id = $1`, [id, BANCA_AFIL]);
       // Cambian los candidatos → la base armada (paso 3) queda vieja: se vuelve a armar.
       await client.query('DELETE FROM generacion_final WHERE generacion_id = $1', [id]);
       await client.query('UPDATE generacion_base SET base_en = NULL WHERE id = $1', [id]);
