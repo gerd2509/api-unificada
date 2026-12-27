@@ -287,6 +287,10 @@ const VENTAS_EXTRA = [
   ['estabilidad',        'TEXT',          toStr,      ['Estabilidad']],
   ['cme6',               'TEXT',          toStr,      ['CME6']],
   ['cme12',              'TEXT',          toStr,      ['CME12']],
+  // Paso 3 de Generación de Base (hoja AFECTA del DniSeleccionador): correo y aval.
+  ['email',              'TEXT',          toStr,      ['Email']],
+  ['aval1',              'TEXT',          toStr,      ['Aval1']],
+  ['relacion_aval1',     'TEXT',          toStr,      ['RelacionAval1']],
 ];
 // Columnas que devuelve GET /ventas (las de siempre): las EXTRA no viajan a los módulos.
 const VENTAS_SELECT = [...VENTAS_COLS, 'fecha_cv', 'fecha_af', 'updated_at', 'created_at', 'asesor_venta',

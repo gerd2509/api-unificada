@@ -34,6 +34,13 @@ ok('afiliaciones: ignora columnas A:B sin cabecera', !('FECHA' in JSON.parse(f[f
 ok('afiliaciones: tilde en cabecera + entra', f[0] === '01234567' && f[3] === 'NB' && f[18] === true);
 const m = MAPEO.masiva.fila(objetosDe({ headers: ['DNI', 'EDAD', 'DIRECCION', 'DIRECCION'], rows: [[87654321, '45', null, 'CALLE 1']] })[0]);
 ok('masiva: edad numérica', m[0] === '87654321' && m[2] === 45);
+const gb = rq('./services/_generacion_base');
+const sqlB = gb.sqlArmado();
+ok('base: gestión de sedes (sheet + plataforma) hasta el corte', /FROM gestion g/.test(sqlB) && /mt < \$2::date \+ 1/.test(sqlB));
+ok('base: Proveedor Externo y masiva', /generacion_proveedor/.test(sqlB) && /generacion_masiva/.test(sqlB));
+ok('base: descarta DEF-DUD/OBSERVADO, no PÉRDIDA', /DEF-DUD/.test(sqlB) && /OBSERVADO/.test(sqlB) && !/PERDIDA/.test(sqlB));
+ok('base: columnas del SELECT = COLS_FINAL', gb.COLS_FINAL.length === 52);
+ok('proveedor: cabeceras de celular', gb.esCabCel('CEL1') && gb.esCabCel('CELULAR') && !gb.esCabCel('DNITXT'));
 
 const s = app.listen(0, async () => {
   const b = 'http://localhost:' + s.address().port;
@@ -62,6 +69,20 @@ const s = app.listen(0, async () => {
   ok('microzona sin nombre = 400', await go('PUT', '/generacion/config/microzona', {}) === 400);
   ok('archivo desconocido = 400', await go('POST', '/generacion/generaciones/1/archivo/otro/lote', lote) === 400);
   ok('tipo inválido = 400', await go('POST', '/generacion/generaciones', { tipo: 'X', periodo: '2027-01', fecha_corte: '2026-12-31' }) === 400);
+
+  // Paso 3: armado de la base + Proveedor Externo.
+  ok('base: sin candidatos calculados = 400', await go('POST', '/generacion/generaciones/1/base') === 400);
+  const loteProv = { headers: ['Nro Documento CPT', 'DNITXT', 'Cel1', 'Cel2', 'Cel3'], rows: [[5192, '00005192', 962735752, 967027328, 0], [5192, '00005192', 962735752, null, null], ['', '', 911111111, null, null]], inicio: true };
+  const n1 = ins.length;
+  ok('admin: sube proveedor', await go('POST', '/generacion/proveedor/lote', loteProv) === 200);
+  const qp = ins.slice(n1).find(x => /INSERT INTO generacion_proveedor /.test(x.q));
+  ok('proveedor: 1 fila por DNI (gana la última) y sin vacíos', qp && qp.p.length === 4 && qp.p[0] === '00005192' && qp.p[1] === '962735752' && qp.p[2] === null);
+  ok('proveedor: combinar no borra la lista', !qs.slice(-6).some(q => /DELETE FROM generacion_proveedor/.test(q)));
+  ok('proveedor: reemplazar borra en el 1er bloque', await go('POST', '/generacion/proveedor/lote', { ...loteProv, modo: 'reemplazar' }) === 200 && qs.some(q => /DELETE FROM generacion_proveedor/.test(q)));
+  ok('proveedor: sin columna DNI = 400', await go('POST', '/generacion/proveedor/lote', { headers: ['X', 'Cel1'], rows: [[1, 2]] }) === 400);
+  U = { usuario: 'u', nombre: 'X', rol: 'gerente', sede: 'todas', modulos: ['generacion-base'] };
+  ok('gerente: no sube proveedor', await go('POST', '/generacion/proveedor/lote', loteProv) === 403);
+  ok('gerente: no arma la base', await go('POST', '/generacion/generaciones/1/base') === 403);
   s.close();
   console.log(mal ? `MAL ${mal}` : 'TODO OK');
   process.exit(mal ? 1 : 0);

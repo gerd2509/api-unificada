@@ -14,6 +14,7 @@ const compression = require('compression');
 const { aplicarSeguridad, leerCuerpo, crearRequireAuth } = require('./_security');
 const { aplicarAlcance } = require('./_alcance');
 const { sqlCandidatos, COLS_CANDIDATO, CONDICIONES, SQL_RETANQUEO } = require('./_generacion_candidatos');
+const { sqlArmado, COLS_FINAL, filaProveedor } = require('./_generacion_base');
 
 const app = express();
 app.use(compression());
@@ -145,6 +146,39 @@ async function ensureSchema() {
     ALTER TABLE generacion_base ADD COLUMN IF NOT EXISTS candidatos_en TIMESTAMPTZ;
     ALTER TABLE generacion_candidatos ADD COLUMN IF NOT EXISTS en_base BOOLEAN NOT NULL DEFAULT false;
     ALTER TABLE generacion_candidatos ADD COLUMN IF NOT EXISTS en_gestion BOOLEAN NOT NULL DEFAULT false;
+    -- Paso 3: Proveedor Externo (tabla fija, hoja PROVEDOR de la plantilla DniSeleccionador).
+    CREATE TABLE IF NOT EXISTS generacion_proveedor (
+      dni            TEXT PRIMARY KEY,
+      cel1           TEXT,
+      cel2           TEXT,
+      cel3           TEXT,
+      actualizado_en TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS generacion_proveedor_cargas (
+      id          BIGSERIAL PRIMARY KEY,
+      archivo     TEXT,
+      filas       INTEGER,
+      modo        TEXT,
+      cargado_por TEXT,
+      creado_en   TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    -- Paso 3: la base armada (una fila por DNI, con los datos que pegaba el DniSeleccionador).
+    CREATE TABLE IF NOT EXISTS generacion_final (
+      generacion_id  BIGINT NOT NULL REFERENCES generacion_base(id) ON DELETE CASCADE,
+      dni TEXT NOT NULL, origen TEXT, tipo_base TEXT, tipo_cliente TEXT, recurrencia TEXT, vigencia TEXT,
+      nombre TEXT, sede TEXT, zona TEXT, microzona TEXT, departamento TEXT, provincia TEXT, distrito TEXT,
+      centro_poblado TEXT, tipo_via TEXT, nombre_via TEXT, numero_via TEXT, tipo_zona TEXT, referencia TEXT,
+      telefono TEXT, movil TEXT, nextel TEXT, fax TEXT, email TEXT, aval1 TEXT, relacion_aval1 TEXT,
+      referidos TEXT, condicion_domicilio TEXT, cme6 TEXT, cme12 TEXT, vendedor TEXT, monto_cuota NUMERIC(14,2),
+      cuotas_adeuda INTEGER, cuotas_pagadas INTEGER, ultima_fecha_pago DATE, dias INTEGER, rango SMALLINT,
+      proveedor1 TEXT, proveedor2 TEXT, proveedor3 TEXT, cel_actual TEXT, numeros TEXT,
+      bancarizado TEXT, deuda_sbs TEXT, recurrencia_banca TEXT, edad INTEGER,
+      detalle_gestion TEXT, producto_interes TEXT, fecha_gestion DATE,
+      compra_reciente BOOLEAN NOT NULL DEFAULT false,
+      entra BOOLEAN NOT NULL DEFAULT false, motivo TEXT,
+      PRIMARY KEY (generacion_id, dni)
+    );
+    ALTER TABLE generacion_base ADD COLUMN IF NOT EXISTS base_en TIMESTAMPTZ;
   `);
   await sembrarFijas();
   schemaListo = true;
@@ -168,6 +202,12 @@ async function sembrarFijas() {
       `INSERT INTO generacion_microzonas (microzona, zona, atendida, dormidos)
        SELECT x->>'microzona', x->>'zona', (x->>'atendida')::boolean, (x->>'dormidos')::boolean
        FROM jsonb_array_elements($1::jsonb) x ON CONFLICT (microzona) DO NOTHING`, [JSON.stringify(seed.microzonas)]);
+  }
+  // Zona (sede) de cada microzona para la columna «Zonas» de la base: solo se llena donde falta.
+  if (seed.zonas && Object.keys(seed.zonas).length) {
+    await pgPool.query(
+      `UPDATE generacion_microzonas m SET zona = x.zona FROM jsonb_each_text($1::jsonb) x(microzona, zona)
+       WHERE m.microzona = x.microzona AND (m.zona IS NULL OR m.zona = '')`, [JSON.stringify(seed.zonas)]);
   }
 }
 
@@ -240,7 +280,9 @@ app.get('/generaciones', async (_req, res) => {
              (SELECT COUNT(*)::int FROM generacion_afiliaciones a WHERE a.generacion_id = g.id AND a.entra) AS afiliaciones_entran,
              (SELECT COUNT(*)::int FROM generacion_masiva m WHERE m.generacion_id = g.id) AS masiva,
              (SELECT COUNT(*)::int FROM generacion_candidatos c WHERE c.generacion_id = g.id AND c.entra) AS candidatos,
-             g.candidatos_en
+             g.candidatos_en,
+             (SELECT COUNT(*)::int FROM generacion_final f WHERE f.generacion_id = g.id AND f.entra) AS base,
+             g.base_en
       FROM generacion_base g ORDER BY g.id DESC LIMIT 50`);
     res.json(rows);
   } catch (e) { console.error('❌ GET /generaciones:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
@@ -396,6 +438,9 @@ app.post('/generaciones/:id/candidatos', async (req, res) => {
       await client.query('BEGIN');
       await client.query(`SET LOCAL statement_timeout = '90s'`);
       await client.query('DELETE FROM generacion_candidatos WHERE generacion_id = $1', [id]);
+      // Cambian los candidatos → la base armada (paso 3) queda vieja: se vuelve a armar.
+      await client.query('DELETE FROM generacion_final WHERE generacion_id = $1', [id]);
+      await client.query('UPDATE generacion_base SET base_en = NULL WHERE id = $1', [id]);
       const r = await client.query(`
         INSERT INTO generacion_candidatos (generacion_id, ${COLS_CANDIDATO.join(', ')}, retanqueo, entra, motivo)
         SELECT $2::bigint, x.*, ${SQL_RETANQUEO}, ${entra},
@@ -461,6 +506,142 @@ app.get('/generaciones/:id/candidatos', async (req, res) => {
       ORDER BY dni LIMIT 80000`, [id]);
     res.json(rows);
   } catch (e) { console.error('❌ GET /generaciones/:id/candidatos:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+// ── Paso 3: armado de la base ────────────────────────────────────────────────
+// A cada DNI que entra (candidatos + afiliaciones) le pega los datos de su última compra,
+// Proveedor Externo, consulta masiva y la última gestión de sedes; aplica los descartes.
+app.post('/generaciones/:id/base', async (req, res) => {
+  if (!pgPool) return sinBD(res);
+  const id = ent(req.params.id);
+  try {
+    await ensureSchema();
+    const g = await pgPool.query(
+      `SELECT tipo, to_char(fecha_corte,'YYYY-MM-DD') corte, periodo, candidatos_en FROM generacion_base WHERE id = $1`, [id]);
+    if (!g.rows.length) return res.status(404).json({ success: false, message: 'La generación no existe.' });
+    const { tipo, corte } = g.rows[0];
+    const periodo = g.rows[0].periodo || String(corte).slice(0, 7);
+    if (!g.rows[0].candidatos_en) return res.status(400).json({ success: false, message: 'Primero calcula los candidatos (paso 2).' });
+    const client = await pgPool.connect();
+    let n = 0;
+    try {
+      await client.query('BEGIN');
+      await client.query(`SET LOCAL statement_timeout = '120s'`);
+      await client.query('DELETE FROM generacion_final WHERE generacion_id = $1', [id]);
+      const r = await client.query(`
+        INSERT INTO generacion_final (generacion_id, ${COLS_FINAL.join(', ')})
+        SELECT $1::bigint, x.* FROM (${sqlArmado()}) x`, [id, corte, periodo, tipo]);
+      n = r.rowCount;
+      await client.query('UPDATE generacion_base SET base_en = now(), actualizado_en = now() WHERE id = $1', [id]);
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+    res.json({ success: true, filas: n });
+  } catch (e) {
+    console.error('❌ POST /generaciones/:id/base:', e);
+    res.status(500).json({ success: false, message: 'No se pudo armar la base.' });
+  }
+});
+
+app.get('/generaciones/:id/base/resumen', async (req, res) => {
+  if (!pgPool) return sinBD(res);
+  const id = ent(req.params.id);
+  try {
+    await ensureSchema();
+    const [tot, mot, tb, tc, zo, gen] = await Promise.all([
+      pgPool.query(`SELECT COUNT(*)::int total, COUNT(*) FILTER (WHERE entra)::int entran,
+                           COUNT(*) FILTER (WHERE entra AND origen = 'AFILIACION')::int afiliaciones,
+                           COUNT(*) FILTER (WHERE entra AND numeros IS NOT NULL)::int con_numeros,
+                           COUNT(*) FILTER (WHERE entra AND numeros IS NULL)::int sin_numeros,
+                           COUNT(*) FILTER (WHERE entra AND proveedor1 IS NOT NULL)::int con_proveedor,
+                           COUNT(*) FILTER (WHERE entra AND cel_actual IS NOT NULL)::int con_cel_actual,
+                           COUNT(*) FILTER (WHERE entra AND detalle_gestion IS NOT NULL)::int con_gestion,
+                           COUNT(*) FILTER (WHERE entra AND bancarizado IS NULL AND origen <> 'AFILIACION')::int sin_masiva
+                    FROM generacion_final WHERE generacion_id = $1`, [id]),
+      pgPool.query(`SELECT motivo, COUNT(*)::int n FROM generacion_final WHERE generacion_id = $1 AND NOT entra
+                    GROUP BY motivo ORDER BY n DESC`, [id]),
+      pgPool.query(`SELECT tipo_base k, COUNT(*)::int n FROM generacion_final WHERE generacion_id = $1 AND entra
+                    GROUP BY 1 ORDER BY n DESC`, [id]),
+      pgPool.query(`SELECT tipo_cliente k, COUNT(*)::int n FROM generacion_final WHERE generacion_id = $1 AND entra
+                    GROUP BY 1 ORDER BY n DESC`, [id]),
+      pgPool.query(`SELECT COALESCE(zona, '(sin zona)') k, COUNT(*)::int n FROM generacion_final
+                    WHERE generacion_id = $1 AND entra GROUP BY 1 ORDER BY n DESC`, [id]),
+      pgPool.query(`SELECT base_en FROM generacion_base WHERE id = $1`, [id]),
+    ]);
+    res.json({ success: true, ...tot.rows[0], descartes: mot.rows, por_tipo_base: tb.rows, por_tipo_cliente: tc.rows,
+      por_zona: zo.rows, armado_en: gen.rows[0]?.base_en || null });
+  } catch (e) { console.error('❌ GET /generaciones/:id/base/resumen:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+// Detalle para el Excel: ?todos=1 trae también los descartados (con su motivo).
+app.get('/generaciones/:id/base', async (req, res) => {
+  if (!pgPool) return sinBD(res);
+  const id = ent(req.params.id), todos = req.query.todos === '1';
+  try {
+    await ensureSchema();
+    const cols = COLS_FINAL.map(c => (['ultima_fecha_pago', 'fecha_gestion'].includes(c) ? `to_char(${c},'YYYY-MM-DD') ${c}` : c));
+    const { rows } = await pgPool.query(`
+      SELECT ${cols.join(', ')} FROM generacion_final WHERE generacion_id = $1 ${todos ? '' : 'AND entra'}
+      ORDER BY zona NULLS LAST, dni LIMIT 80000`, [id]);
+    res.json(rows);
+  } catch (e) { console.error('❌ GET /generaciones/:id/base:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+// ── Proveedor Externo (tabla fija) ───────────────────────────────────────────
+// Hoy la lista es fija; si el proveedor la actualiza se vuelve a subir:
+//   modo 'combinar' (por defecto) = actualiza los DNI que vienen y agrega los nuevos.
+//   modo 'reemplazar' = el 1er bloque borra la lista anterior.
+app.get('/proveedor', async (_req, res) => {
+  if (!pgPool) return sinBD(res);
+  try {
+    await ensureSchema();
+    const [t, c] = await Promise.all([
+      pgPool.query(`SELECT COUNT(*)::int dnis, COUNT(*) FILTER (WHERE cel1 IS NOT NULL)::int con_celular,
+                           MAX(actualizado_en) actualizado_en FROM generacion_proveedor`),
+      pgPool.query(`SELECT archivo, filas, modo, cargado_por, creado_en FROM generacion_proveedor_cargas ORDER BY id DESC LIMIT 1`),
+    ]);
+    res.json({ success: true, ...t.rows[0], ultima_carga: c.rows[0] || null });
+  } catch (e) { console.error('❌ GET /proveedor:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+app.post('/proveedor/lote', async (req, res) => {
+  if (!pgPool) return sinBD(res);
+  const objs = objetosDe(req.body);
+  if (!objs) return res.status(400).json({ success: false, message: 'Bloque inválido.' });
+  const cabs = req.body.headers.map(norm);
+  if (!cabs.some(c => ['DNITXT', 'DNI', 'NRODOCUMENTOCPT', 'NRODOCUMENTO', 'DOCUMENTO', 'DNICLIENTE'].includes(c))) {
+    return res.status(400).json({ success: false, message: 'El archivo no tiene la columna del DNI.' });
+  }
+  const reemplazar = req.body.modo === 'reemplazar';
+  // Un DNI repetido en el bloque: gana la última fila (ON CONFLICT no admite el mismo DNI 2 veces).
+  const porDni = new Map();
+  for (const o of objs) { const f = filaProveedor(o.n, cabs, dni); if (f) porDni.set(f[0], f); }
+  const filas = [...porDni.values()];
+  try {
+    await ensureSchema();
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      if (req.body.inicio && reemplazar) await client.query('DELETE FROM generacion_proveedor');
+      for (let i = 0; i < filas.length; i += 2000) {
+        const params = [], tuples = filas.slice(i, i + 2000).map((f, k) => { params.push(...f); return `($${k * 4 + 1},$${k * 4 + 2},$${k * 4 + 3},$${k * 4 + 4})`; });
+        await client.query(
+          `INSERT INTO generacion_proveedor (dni, cel1, cel2, cel3) VALUES ${tuples.join(',')}
+           ON CONFLICT (dni) DO UPDATE SET cel1 = EXCLUDED.cel1, cel2 = EXCLUDED.cel2, cel3 = EXCLUDED.cel3, actualizado_en = now()`, params);
+      }
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+    res.json({ success: true, filas: filas.length, sin_dni: objs.length - filas.length });
+  } catch (e) { console.error('❌ POST /proveedor/lote:', e); res.status(500).json({ success: false, message: 'No se pudo guardar el bloque.' }); }
+});
+
+app.post('/proveedor/fin', async (req, res) => {
+  if (!pgPool) return sinBD(res);
+  try {
+    await ensureSchema();
+    await pgPool.query(`INSERT INTO generacion_proveedor_cargas (archivo, filas, modo, cargado_por) VALUES ($1,$2,$3,$4)`,
+      [txt(req.body?.archivo), ent(req.body?.filas) || 0, req.body?.modo === 'reemplazar' ? 'reemplazar' : 'combinar', quien(req)]);
+    res.json({ success: true });
+  } catch (e) { console.error('❌ POST /proveedor/fin:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
 });
 
 // ── Tablas fijas (editables) ─────────────────────────────────────────────────
