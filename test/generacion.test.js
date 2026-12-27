@@ -41,6 +41,33 @@ const sqlB = gb.sqlArmado();
 ok('base: gestión de sedes (sheet + plataforma) hasta el corte', /FROM gestion g/.test(sqlB) && /mt < \$2::date \+ 1/.test(sqlB));
 ok('base: Proveedor Externo y masiva', /generacion_proveedor/.test(sqlB) && /generacion_masiva/.test(sqlB));
 ok('base: zona de afiliaciones sin SEDE/RELENOR/RETAIL', /RELENOR\|RETAIL/.test(sqlB));
+// Paso 4: asignación
+const { asignar } = require('../services/_generacion_asignacion');
+{
+  const vend = new Map([['LAMBAYEQUE', ['ANA', 'BETO']], ['MOTUPE', ['CARLA']], ['REALZZA CHICLAYO', ['RZ1']]]);
+  const filas = [
+    { dni: '1', zona: 'Lambayeque', tipo_base: 'VIGENTE', vendedor: 'beto', numeros: '9', fecha_gestion: null },
+    { dni: '2', zona: 'LAMBAYEQUE', tipo_base: 'DORMIDO', vendedor: 'X', numeros: '9', fecha_gestion: null },
+    { dni: '3', zona: 'LAMBAYEQUE', tipo_base: 'DORMIDO', vendedor: 'X', numeros: null, fecha_gestion: null },
+    { dni: '4', zona: 'JAYANCA', tipo_base: 'VIGENTE', vendedor: 'X', numeros: '9', fecha_gestion: null },
+    { dni: '5', zona: 'CHICLAYO', tipo_base: 'NO VIGENTE', vendedor: 'X', numeros: '9', fecha_gestion: null },
+    { dni: '6', zona: 'OLMOS', tipo_base: 'AFILIACIONES', vendedor: null, numeros: '9', fecha_gestion: null },
+  ];
+  const r1 = asignar(filas, vend, new Map(), {});
+  const by = (r, d) => r.filas.find(f => f.dni === d);
+  ok('asignación: se queda con su último vendedor activo', by(r1, '1').asignacion_final === 'BETO' && by(r1, '1').canal === 'PISO');
+  ok('asignación: dormido con número y sin gestión → CONTACT', by(r1, '2').canal === 'CONTACT' && by(r1, '2').asignacion_piso === null && !!by(r1, '2').asignacion_final);
+  ok('asignación: dormido sin número → PISO', by(r1, '3').canal === 'PISO');
+  ok('asignación: sede cerrada sin elección → SIN DESTINO', by(r1, '4').canal === 'SIN DESTINO' && r1.avisos.sin_destino.some(x => x.zona === 'JAYANCA'));
+  ok('asignación: Chiclayo → Realzza', by(r1, '5').canal === 'REALZZA' && by(r1, '5').asignacion_final === 'RZ1');
+  ok('asignación: sede sin vendedores activos avisa', r1.avisos.sin_destino.some(x => x.zona === 'OLMOS'));
+  const r2 = asignar(filas, vend, new Map([['JAYANCA', 'MOTUPE']]), { asesora: 'PATRICIA', sedes: ['lambayeque'], cantidad: 1 });
+  ok('asignación: Jayanca enviada a Motupe se reparte con sus vendedores', by(r2, '4').sede_asignada === 'MOTUPE' && by(r2, '4').asignacion_final === 'CARLA');
+  ok('asignación: Call sedes toma de CONTACT', by(r2, '2').canal === 'CALL' && by(r2, '2').asignacion_final === 'PATRICIA');
+  const parejo = asignar(Array.from({ length: 10 }, (_, i) => ({ dni: 'p' + i, zona: 'LAMBAYEQUE', tipo_base: 'VIGENTE', vendedor: null, numeros: '9' })), vend, new Map(), {});
+  ok('asignación: la Ñ no se pierde', require('../services/_generacion_asignacion').clave(' ferreñafe  ') === 'FERREÑAFE' && require('../services/_generacion_asignacion').clave('Mochumí') === 'MOCHUMI');
+  ok('asignación: reparto parejo', parejo.filas.filter(f => f.asignacion_final === 'ANA').length === 5);
+}
 const sqlC = require('../services/_generacion_candidatos').sqlCandidatos();
 ok('candidatos: dormido sin deuda y rango 1-5', /adeuda = 0 AND dias > 365/.test(sqlC) && /AND COALESCE\(rango BETWEEN 1 AND 5, false\)\s+AND microzona IN \(SELECT microzona FROM mzd\)/.test(sqlC));
 ok('base: descarta DEF-DUD/OBSERVADO, no PÉRDIDA', /DEF-DUD/.test(sqlB) && /OBSERVADO/.test(sqlB) && !/PERDIDA/.test(sqlB));

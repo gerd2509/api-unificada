@@ -109,7 +109,7 @@ fi AS (
   SELECT u.dni, u.origen,
     CASE WHEN a.dni IS NOT NULL THEN 'AFILIACIONES' ELSE c.vigencia END AS tipo_base,
     CASE WHEN a.dni IS NOT NULL THEN 'AFILIACIONES' ELSE ${SQL_TIPO_CLIENTE} END AS tipo_cliente,
-    CASE WHEN c.rango IS NOT NULL THEN 'R-' || c.rango END AS recurrencia,
+    CASE WHEN a.dni IS NOT NULL THEN 'AFILIACIONES' WHEN c.rango IS NOT NULL THEN 'R-' || c.rango END AS recurrencia,
     COALESCE(c.vigencia, a.vigencia) AS vigencia,
     COALESCE(uv.cliente_venta, NULLIF(concat_ws(' ', a.datos->>'APELLIDO PATERNO', a.datos->>'APELLIDO MATERNO', a.datos->>'NOMBRES'), '')) AS nombre,
     COALESCE(uv.sede, a.sede) AS sede,

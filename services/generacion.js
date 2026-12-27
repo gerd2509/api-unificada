@@ -15,6 +15,7 @@ const { aplicarSeguridad, leerCuerpo, crearRequireAuth } = require('./_security'
 const { aplicarAlcance } = require('./_alcance');
 const { sqlCandidatos, COLS_CANDIDATO, CONDICIONES, SQL_RETANQUEO } = require('./_generacion_candidatos');
 const { sqlArmado, COLS_FINAL, filaProveedor } = require('./_generacion_base');
+const { asignar, clave, destinoPorDefecto, NO_ASIGNAR } = require('./_generacion_asignacion');
 
 const app = express();
 app.use(compression());
@@ -179,6 +180,18 @@ async function ensureSchema() {
       PRIMARY KEY (generacion_id, dni)
     );
     ALTER TABLE generacion_base ADD COLUMN IF NOT EXISTS base_en TIMESTAMPTZ;
+    -- Paso 4: asignación (canal y vendedor) + destino fijo de cada zona (sedes que cierran).
+    ALTER TABLE generacion_final ADD COLUMN IF NOT EXISTS sede_asignada TEXT;
+    ALTER TABLE generacion_final ADD COLUMN IF NOT EXISTS canal TEXT;
+    ALTER TABLE generacion_final ADD COLUMN IF NOT EXISTS asignacion_piso TEXT;
+    ALTER TABLE generacion_final ADD COLUMN IF NOT EXISTS asignacion_final TEXT;
+    ALTER TABLE generacion_base ADD COLUMN IF NOT EXISTS asignado_en TIMESTAMPTZ;
+    ALTER TABLE generacion_base ADD COLUMN IF NOT EXISTS asignacion_cfg JSONB;
+    CREATE TABLE IF NOT EXISTS generacion_zona_destino (
+      zona           TEXT PRIMARY KEY,
+      destino        TEXT NOT NULL,      -- sede del CAP, 'REALZZA CHICLAYO' o 'NO ASIGNAR'
+      actualizado_en TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
   `);
   await sembrarFijas();
   schemaListo = true;
@@ -282,7 +295,7 @@ app.get('/generaciones', async (_req, res) => {
              (SELECT COUNT(*)::int FROM generacion_candidatos c WHERE c.generacion_id = g.id AND c.entra) AS candidatos,
              g.candidatos_en,
              (SELECT COUNT(*)::int FROM generacion_final f WHERE f.generacion_id = g.id AND f.entra) AS base,
-             g.base_en
+             g.base_en, g.asignado_en
       FROM generacion_base g ORDER BY g.id DESC LIMIT 50`);
     res.json(rows);
   } catch (e) { console.error('❌ GET /generaciones:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
@@ -444,7 +457,7 @@ app.post('/generaciones/:id/candidatos', async (req, res) => {
         WHERE generacion_id = $1`, [id, BANCA_AFIL]);
       // Cambian los candidatos → la base armada (paso 3) queda vieja: se vuelve a armar.
       await client.query('DELETE FROM generacion_final WHERE generacion_id = $1', [id]);
-      await client.query('UPDATE generacion_base SET base_en = NULL WHERE id = $1', [id]);
+      await client.query('UPDATE generacion_base SET base_en = NULL, asignado_en = NULL WHERE id = $1', [id]);
       const r = await client.query(`
         INSERT INTO generacion_candidatos (generacion_id, ${COLS_CANDIDATO.join(', ')}, retanqueo, entra, motivo)
         SELECT $2::bigint, x.*, ${SQL_RETANQUEO}, ${entra},
@@ -536,7 +549,7 @@ app.post('/generaciones/:id/base', async (req, res) => {
         INSERT INTO generacion_final (generacion_id, ${COLS_FINAL.join(', ')})
         SELECT $1::bigint, x.* FROM (${sqlArmado()}) x`, [id, corte, periodo, tipo]);
       n = r.rowCount;
-      await client.query('UPDATE generacion_base SET base_en = now(), actualizado_en = now() WHERE id = $1', [id]);
+      await client.query('UPDATE generacion_base SET base_en = now(), asignado_en = NULL, actualizado_en = now() WHERE id = $1', [id]);
       await client.query('COMMIT');
     } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
     res.json({ success: true, filas: n });
@@ -582,12 +595,131 @@ app.get('/generaciones/:id/base', async (req, res) => {
   const id = ent(req.params.id), todos = req.query.todos === '1';
   try {
     await ensureSchema();
-    const cols = COLS_FINAL.map(c => (['ultima_fecha_pago', 'fecha_gestion'].includes(c) ? `to_char(${c},'YYYY-MM-DD') ${c}` : c));
+    const cols = [...COLS_FINAL, 'sede_asignada', 'canal', 'asignacion_piso', 'asignacion_final']
+      .map(c => (['ultima_fecha_pago', 'fecha_gestion'].includes(c) ? `to_char(${c},'YYYY-MM-DD') ${c}` : c));
     const { rows } = await pgPool.query(`
       SELECT ${cols.join(', ')} FROM generacion_final WHERE generacion_id = $1 ${todos ? '' : 'AND entra'}
       ORDER BY zona NULLS LAST, dni LIMIT 80000`, [id]);
     res.json(rows);
   } catch (e) { console.error('❌ GET /generaciones/:id/base:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+// ── Paso 4: asignación ───────────────────────────────────────────────────────
+// Vendedores ACTIVOS del CAP por sede (clave normalizada → nombres).
+async function vendedoresActivos() {
+  const { rows } = await pgPool.query(
+    `SELECT vendedor, sede FROM cap_asesores WHERE upper(btrim(COALESCE(estado,''))) = 'ACTIVO'
+       AND btrim(COALESCE(vendedor,'')) <> '' ORDER BY sede, vendedor`);
+  const m = new Map();
+  for (const r of rows) {
+    const k = clave(r.sede); if (!k) continue;
+    const l = m.get(k) || []; if (!l.includes(r.vendedor.trim())) l.push(r.vendedor.trim()); m.set(k, l);
+  }
+  return m;
+}
+async function destinosGuardados() {
+  const { rows } = await pgPool.query('SELECT zona, destino FROM generacion_zona_destino');
+  return new Map(rows.map(r => [clave(r.zona), r.destino]));
+}
+
+// Estado del paso: zonas de la base con su destino, sedes activas y el resumen si ya se asignó.
+app.get('/generaciones/:id/asignacion', async (req, res) => {
+  if (!pgPool) return sinBD(res);
+  const id = ent(req.params.id);
+  try {
+    await ensureSchema();
+    const [vend, dest, zon, gen] = await Promise.all([
+      vendedoresActivos(), destinosGuardados(),
+      pgPool.query(`SELECT zona, COUNT(*)::int n FROM generacion_final WHERE generacion_id = $1 AND entra GROUP BY 1 ORDER BY 1`, [id]),
+      pgPool.query(`SELECT asignado_en, asignacion_cfg FROM generacion_base WHERE id = $1`, [id]),
+    ]);
+    if (!gen.rows.length) return res.status(404).json({ success: false, message: 'La generación no existe.' });
+    const zonas = new Map();
+    for (const r of zon.rows) {
+      const k = clave(r.zona) || '(SIN ZONA)';
+      zonas.set(k, (zonas.get(k) || 0) + r.n);
+    }
+    const asignado_en = gen.rows[0].asignado_en;
+    let resumen = null;
+    if (asignado_en) {
+      const [can, ven] = await Promise.all([
+        pgPool.query(`SELECT COALESCE(sede_asignada,'—') sede, canal, COUNT(*)::int n FROM generacion_final
+                      WHERE generacion_id = $1 AND entra GROUP BY 1,2 ORDER BY 1,2`, [id]),
+        pgPool.query(`SELECT sede_asignada sede, asignacion_final vendedor,
+                             COUNT(*) FILTER (WHERE canal = 'PISO')::int piso, COUNT(*) FILTER (WHERE canal = 'CONTACT')::int contact,
+                             COUNT(*) FILTER (WHERE canal = 'REALZZA')::int realzza, COUNT(*) FILTER (WHERE canal = 'CALL')::int call,
+                             COUNT(*)::int total
+                      FROM generacion_final WHERE generacion_id = $1 AND entra AND asignacion_final IS NOT NULL
+                      GROUP BY 1,2 ORDER BY 1,2`, [id]),
+      ]);
+      resumen = { por_sede_canal: can.rows, por_vendedor: ven.rows, avisos: gen.rows[0].asignacion_cfg?.avisos || null };
+    }
+    res.json({
+      success: true,
+      zonas: [...zonas].map(([zona, n]) => ({ zona, n, destino: dest.get(zona) || null, por_defecto: destinoPorDefecto(zona, vend) })),
+      sedes: [...vend].map(([sede, vendedores]) => ({ sede, vendedores })),
+      cfg: gen.rows[0].asignacion_cfg || null, asignado_en, resumen,
+    });
+  } catch (e) { console.error('❌ GET /generaciones/:id/asignacion:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+// Destino fijo de una zona: sede del CAP, REALZZA CHICLAYO, NO ASIGNAR o '' (= por defecto).
+app.put('/config/zona-destino', async (req, res) => {
+  if (!pgPool) return sinBD(res);
+  const zona = clave(req.body?.zona), destino = clave(req.body?.destino);
+  if (!zona) return res.status(400).json({ success: false, message: 'Falta la zona.' });
+  try {
+    await ensureSchema();
+    if (!destino) await pgPool.query('DELETE FROM generacion_zona_destino WHERE zona = $1', [zona]);
+    else {
+      const vend = await vendedoresActivos();
+      if (destino !== NO_ASIGNAR && !vend.has(destino)) return res.status(400).json({ success: false, message: 'Esa sede no tiene vendedores activos en el CAP.' });
+      await pgPool.query(`INSERT INTO generacion_zona_destino (zona, destino) VALUES ($1, $2)
+                          ON CONFLICT (zona) DO UPDATE SET destino = EXCLUDED.destino, actualizado_en = now()`, [zona, destino]);
+    }
+    res.json({ success: true });
+  } catch (e) { console.error('❌ PUT /config/zona-destino:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
+});
+
+// Asigna canal y vendedor a toda la base armada. Body: {call: {asesora, sedes: [], cantidad}}.
+app.post('/generaciones/:id/asignar', async (req, res) => {
+  if (!pgPool) return sinBD(res);
+  const id = ent(req.params.id);
+  const c = req.body?.call || {};
+  const call = { asesora: String(c.asesora || '').trim().slice(0, 120), sedes: Array.isArray(c.sedes) ? c.sedes.map(clave).filter(Boolean).slice(0, 20) : [],
+    cantidad: Math.max(0, Math.min(5000, parseInt(c.cantidad, 10) || 0)) };
+  try {
+    await ensureSchema();
+    const g = await pgPool.query('SELECT base_en FROM generacion_base WHERE id = $1', [id]);
+    if (!g.rows.length) return res.status(404).json({ success: false, message: 'La generación no existe.' });
+    if (!g.rows[0].base_en) return res.status(400).json({ success: false, message: 'Primero arma la base (paso 3).' });
+    const [vend, dest, base] = await Promise.all([
+      vendedoresActivos(), destinosGuardados(),
+      pgPool.query(`SELECT dni, zona, tipo_base, vendedor, numeros, fecha_gestion FROM generacion_final
+                    WHERE generacion_id = $1 AND entra`, [id]),
+    ]);
+    const r = asignar(base.rows, vend, dest, call);
+    const col = (k) => r.filas.map(f => f[k]);
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SET LOCAL statement_timeout = '90s'`);
+      await client.query(`UPDATE generacion_final SET sede_asignada = NULL, canal = NULL, asignacion_piso = NULL, asignacion_final = NULL
+                          WHERE generacion_id = $1`, [id]);
+      await client.query(`
+        UPDATE generacion_final f SET sede_asignada = u.sede, canal = u.canal, asignacion_piso = u.ap, asignacion_final = u.af
+        FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[]) AS u(dni, sede, canal, ap, af)
+        WHERE f.generacion_id = $1 AND f.dni = u.dni`,
+        [id, col('dni'), col('sede_asignada'), col('canal'), col('asignacion_piso'), col('asignacion_final')]);
+      await client.query(`UPDATE generacion_base SET asignado_en = now(), asignacion_cfg = $2::jsonb, actualizado_en = now() WHERE id = $1`,
+        [id, JSON.stringify({ call, avisos: r.avisos })]);
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+    res.json({ success: true, filas: r.filas.length, avisos: r.avisos });
+  } catch (e) {
+    console.error('❌ POST /generaciones/:id/asignar:', e);
+    res.status(500).json({ success: false, message: 'No se pudo asignar la base.' });
+  }
 });
 
 // ── Proveedor Externo (tabla fija) ───────────────────────────────────────────
