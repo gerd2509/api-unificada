@@ -31,6 +31,9 @@ ok('entregar completo', X.cambioDelAsesor({ ...listo, docs: { ...listo.docs, fot
 ok('entregar sin decir si es casado = error', !!X.cambioDelAsesor({ ...listo, casado: null, docs: { ...listo.docs, foto_chasis: true } }, { entregar: true }, 'T').error);
 ok('no se edita lo entregado', !!X.cambioDelAsesor({ ...listo, entregado_en: 'x' }, { doc: 'foto_moto', ok: false }, 'T').error);
 ok('jefe no verifica lo no entregado', !!X.cambioDelJefe(base, { ok: true }, 'T', 'J').error);
+const nota = X.cambioDelJefe(base, { ok: false, observacion: 'Pide la bancarización hoy' }, 'T', 'J').set;
+ok('atrasado: el jefe deja una nota sin tocar los pasos', nota && nota.observacion === 'Pide la bancarización hoy' && !('entregado_en' in nota) && !('verificado_en' in nota));
+ok('atrasado: nota vacía = error', !!X.cambioDelJefe(base, { ok: false }, 'T', 'J').error);
 const obs = X.cambioDelJefe({ ...listo, entregado_en: 'x' }, { ok: false, observacion: 'Falta firma' }, 'T', 'J').set;
 ok('observar devuelve al asesor', obs.entregado_en === null && obs.observacion === 'Falta firma');
 ok('observar sin texto = error', !!X.cambioDelJefe({ ...listo, entregado_en: 'x' }, { ok: false }, 'T', 'J').error);

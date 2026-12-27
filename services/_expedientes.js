@@ -111,9 +111,14 @@ function cambioDelAsesor(v, cuerpo, ahora) {
 /** Visto bueno del jefe: { ok: true } verifica · { ok: false, observacion } lo devuelve al asesor. */
 function cambioDelJefe(v, cuerpo, ahora, quien) {
   const b = cuerpo || {};
-  if (!v.entregado_en) return { error: 'El asesor todavía no entrega el expediente.' };
-  if (b.ok === true) return { set: { verificado_en: ahora, verificado_por: quien, observacion: null } };
   const obs = String(b.observacion || '').trim().slice(0, 300);
+  if (!v.entregado_en) {
+    // Sin entregar (p. ej. atrasado): el jefe solo puede dejarle una nota al asesor; los pasos no cambian.
+    if (b.ok === true) return { error: 'El asesor todavía no entrega el expediente.' };
+    if (!obs) return { error: 'Escribe el mensaje para el asesor.' };
+    return { set: { observacion: obs, verificado_por: quien } };
+  }
+  if (b.ok === true) return { set: { verificado_en: ahora, verificado_por: quien, observacion: null } };
   if (!obs) return { error: 'Escribe qué falta o qué está mal.' };
   return { set: { entregado_en: null, verificado_en: null, verificado_por: quien, observacion: obs } };
 }
