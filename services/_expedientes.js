@@ -1,15 +1,15 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // Expedientes de motos (Realzza). Cada moto facturada en ventas_realzza tiene 4 pasos que
 // MARCA el asesor que la vendió (solo checks, sin archivos):
-//   1. Bancarización solicitada                  → máximo 3 días desde la factura (fecha_cv)
-//   2. Documentos enviados para inmatriculación   → máximo 3 días desde el paso 1
-//   3. Inmatriculación recibida                   → sin plazo (depende de registros públicos)
-//   4. Expediente completo entregado              → máximo 3 días desde el paso 3
+//   1. Bancarización solicitada · 2. Documentos enviados para inmatriculación
+//   3. Inmatriculación recibida · 4. Expediente completo entregado
+// Plazo (pedido del usuario): 3 días MÁXIMO desde la venta (fecha_cv) para TODO, no por paso.
 // El jefe de tienda (o el admin) lo verifica o lo observa; observado vuelve al paso 4.
 // Entran todas las entidades. Solo lógica: la BD va en gestion.js para poder probar esto.
 // ─────────────────────────────────────────────────────────────────────────────
 const PLAZO_DIAS = 3;
-const DESDE = '2026-12-01';   // ventas facturadas desde este día
+const DESDE = '2027-01-02';              // el control empieza con las ventas de este día
+const DESDE_VISTA_PREVIA = '2026-12-01'; // solo el admin: ver cómo se vería con ventas anteriores
 
 /** Documentos del expediente. `aplica(v)` decide si se pide para esa venta. */
 const DOCUMENTOS = [
@@ -41,20 +41,15 @@ function documentosDe(v) {
 /**
  * Estado de un expediente. `v` = venta + su fila de expedientes_moto (si tiene).
  *   paso      1..4 = el que falta · 5 = entregado (por verificar o verificado)
- *   vence     día límite del paso que falta (null en el paso 3 y al entregar)
- *   atrasado  hoy ya pasó `vence` · diasAtraso cuántos días
+ *   vence     día límite para tener TODO entregado: venta + 3 días (null al entregar)
+ *   atrasado  hoy ya pasó `vence` sin entregar · diasAtraso cuántos días
  */
 function estadoDe(v, hoy) {
   const fecha = dia(v.fecha_cv);
   const documentos = documentosDe(v);
   const completos = documentos.filter(d => d.ok).length;
-  let paso, desde;
-  if (v.entregado_en) paso = 5;
-  else if (!v.banc_en) { paso = 1; desde = fecha; }
-  else if (!v.docs_en) { paso = 2; desde = dia(v.banc_en); }
-  else if (!v.inmat_en) paso = 3;
-  else { paso = 4; desde = dia(v.inmat_en); }
-  const vence = desde ? sumarDias(desde, PLAZO_DIAS) : null;
+  const paso = v.entregado_en ? 5 : !v.banc_en ? 1 : !v.docs_en ? 2 : !v.inmat_en ? 3 : 4;
+  const vence = paso <= 4 && fecha ? sumarDias(fecha, PLAZO_DIAS) : null;
   const diasAtraso = vence && hoy > vence ? diasEntre(vence, hoy) : 0;
   return {
     paso, vence, atrasado: diasAtraso > 0, diasAtraso, dias: fecha ? diasEntre(fecha, hoy) : 0,
@@ -137,4 +132,4 @@ function resumenPorVendedor(filas) {
   return [...m.values()].sort((a, b) => b.motos - a.motos || a.vendedor.localeCompare(b.vendedor));
 }
 
-module.exports = { PLAZO_DIAS, DESDE, DOCUMENTOS, documentosDe, estadoDe, aFila, cambioDelAsesor, cambioDelJefe, resumenPorVendedor, tiendaDeSede, sumarDias };
+module.exports = { PLAZO_DIAS, DESDE, DESDE_VISTA_PREVIA, DOCUMENTOS, documentosDe, estadoDe, aFila, cambioDelAsesor, cambioDelJefe, resumenPorVendedor, tiendaDeSede, sumarDias };

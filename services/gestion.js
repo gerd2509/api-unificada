@@ -2146,6 +2146,7 @@ app.get('/mis-agendamientos', async (req, res) => {
 // ── Expedientes de motos (Realzza) ──────────────────────────────────────────
 // El asesor marca los 4 pasos de cada moto que vendió (ver _expedientes.js); la jefatura de la
 // tienda lo verifica u observa desde el Panel del supervisor. Solo checks, sin archivos.
+// Plazo: 3 días desde la venta para todo. Empieza con las ventas del 2-ene-2027 (admin: vista previa).
 let expedSchemaOk = false;
 async function ensureExpedientesSchema() {
   if (expedSchemaOk) return;
@@ -2156,20 +2157,24 @@ async function ensureExpedientesSchema() {
   expedSchemaOk = true;
 }
 const EXP_TS = (c) => `to_char(e.${c}, 'YYYY-MM-DD HH24:MI') AS ${c}`;
-const EXP_SQL = `
+const expSql = (desde) => `
   SELECT v.codigo_cv, to_char(v.fecha_cv, 'YYYY-MM-DD') AS fecha_cv, UPPER(TRIM(v.vendedor)) AS vendedor, v.sede, v.productos,
          v.tipo_producto, v.entidad, v.monto_consolidado, v.cuota_inicial, v.doc_identidad,
          ${['banc_en', 'docs_en', 'inmat_en', 'entregado_en', 'verificado_en'].map(EXP_TS).join(', ')},
          e.casado, COALESCE(e.docs, '{}'::jsonb) AS docs, e.observacion, e.verificado_por
     FROM ventas_realzza v LEFT JOIN expedientes_moto e ON e.codigo_cv = v.codigo_cv
-   WHERE v.tipo_producto ILIKE '%MOTO%' AND v.fecha_cv >= '${exped.DESDE}'
+   WHERE v.tipo_producto ILIKE '%MOTO%' AND v.fecha_cv >= '${desde}'
      AND UPPER(COALESCE(v.estado_venta, '')) NOT LIKE '%NOTA DE%' AND UPPER(COALESCE(v.estado_venta, '')) NOT LIKE '%INCAUTA%'
      AND UPPER(COALESCE(v.estado_venta, '')) NOT LIKE '%ANULAD%'`;
+const EXP_SQL = expSql(exped.DESDE);
+// El admin ve desde ya (vista previa con ventas anteriores); asesores y jefes desde exped.DESDE.
+const esAdminExp = (req) => String(req.usuario?.rol || '').trim().toLowerCase() === 'admin';
+const sqlDe = (req) => (esAdminExp(req) ? expSql(exped.DESDE_VISTA_PREVIA) : EXP_SQL);
 const cvValido = (v) => /^\d{1,12}$/.test(String(v || '')) ? String(v) : null;
-async function ventaMoto(cv) {
+async function ventaMoto(cv, sql = EXP_SQL) {
   if (!cvValido(cv)) return null;
   await ensureExpedientesSchema();
-  return (await pgPool.query(`${EXP_SQL} AND v.codigo_cv = $1`, [cvValido(cv)])).rows[0] || null;
+  return (await pgPool.query(`${sql} AND v.codigo_cv = $1`, [cvValido(cv)])).rows[0] || null;
 }
 const vendedorDeVentaMoto = async (cv) => (await ventaMoto(cv))?.vendedor || '';
 const sedeDeVentaMoto = async (cv) => (await ventaMoto(cv))?.sede || '';
@@ -2192,13 +2197,14 @@ app.get('/expedientes-moto/mios', async (req, res) => {
   const admin = String(req.usuario?.rol || '').trim().toLowerCase() === 'admin';
   const asesor = admin && req.query.asesor ? String(req.query.asesor).toUpperCase().trim() : vendedorDeSesion(req);
   const hoy = ahoraLima().ts.slice(0, 10);
-  if (!asesor) return res.json({ hoy, plazo: exped.PLAZO_DIAS, rows: [] });
+  const inicio = admin ? exped.DESDE_VISTA_PREVIA : exped.DESDE;
+  if (!asesor) return res.json({ hoy, plazo: exped.PLAZO_DIAS, desde: inicio, rows: [] });
   try {
     await ensureExpedientesSchema();
     const desde = exped.sumarDias(hoy, -30);
-    const { rows } = await pgPool.query(`${EXP_SQL} AND UPPER(TRIM(v.vendedor)) = $1
+    const { rows } = await pgPool.query(`${sqlDe(req)} AND UPPER(TRIM(v.vendedor)) = $1
       AND (e.verificado_en IS NULL OR e.verificado_en >= $2::date) ORDER BY v.fecha_cv`, [asesor, desde]);
-    res.json({ hoy, plazo: exped.PLAZO_DIAS, rows: rows.map(r => exped.aFila(r, hoy)) });
+    res.json({ hoy, plazo: exped.PLAZO_DIAS, desde: inicio, rows: rows.map(r => exped.aFila(r, hoy)) });
   } catch (e) { console.error('❌ GET /expedientes-moto/mios', e); res.status(500).json({ success: false, message: 'No se pudieron obtener tus expedientes.' }); }
 });
 
@@ -2206,12 +2212,12 @@ app.get('/expedientes-moto/mios', async (req, res) => {
 app.post('/expedientes-moto/:cv', async (req, res) => {
   if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
   try {
-    const v = await ventaMoto(req.params.cv);
+    const v = await ventaMoto(req.params.cv, sqlDe(req));
     if (!v) return res.status(404).json({ success: false, message: 'Esa venta de moto no existe.' });
     const c = exped.cambioDelAsesor(v, req.body, ahoraLima().ts);
     if (c.error) return res.status(400).json({ success: false, message: c.error });
     await guardarExpediente(v.codigo_cv, c.set, quienSoy(req));
-    res.json({ success: true, fila: exped.aFila(await ventaMoto(req.params.cv), ahoraLima().ts.slice(0, 10)) });
+    res.json({ success: true, fila: exped.aFila(await ventaMoto(req.params.cv, sqlDe(req)), ahoraLima().ts.slice(0, 10)) });
   } catch (e) { console.error('❌ POST /expedientes-moto/:cv', e); res.status(500).json({ success: false, message: 'No se pudo guardar.' }); }
 });
 
@@ -2225,10 +2231,10 @@ app.get('/expedientes-moto', async (req, res) => {
   try {
     await ensureExpedientesSchema();
     const ini = `${anio}-${String(mes).padStart(2, '0')}-01`, fin = exped.sumarDias(mes === 12 ? `${anio + 1}-01-01` : `${anio}-${String(mes + 1).padStart(2, '0')}-01`, 0);
-    const { rows } = await pgPool.query(`${EXP_SQL} AND ((v.fecha_cv >= $1::date AND v.fecha_cv < $2::date)
+    const { rows } = await pgPool.query(`${sqlDe(req)} AND ((v.fecha_cv >= $1::date AND v.fecha_cv < $2::date)
       OR (v.fecha_cv < $1::date AND e.verificado_en IS NULL)) ORDER BY v.fecha_cv`, [ini, fin]);
     const filas = rows.map(r => exped.aFila(r, hoy));
-    res.json({ hoy, anio, mes, plazo: exped.PLAZO_DIAS, rows: filas, vendedores: exped.resumenPorVendedor(filas) });
+    res.json({ hoy, anio, mes, plazo: exped.PLAZO_DIAS, desde: esAdminExp(req) ? exped.DESDE_VISTA_PREVIA : exped.DESDE, rows: filas, vendedores: exped.resumenPorVendedor(filas) });
   } catch (e) { console.error('❌ GET /expedientes-moto', e); res.status(500).json({ success: false, message: 'No se pudieron obtener los expedientes.' }); }
 });
 
@@ -2236,12 +2242,12 @@ app.get('/expedientes-moto', async (req, res) => {
 app.post('/expedientes-moto/:cv/verificar', async (req, res) => {
   if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
   try {
-    const v = await ventaMoto(req.params.cv);
+    const v = await ventaMoto(req.params.cv, sqlDe(req));
     if (!v) return res.status(404).json({ success: false, message: 'Esa venta de moto no existe.' });
     const c = exped.cambioDelJefe(v, req.body, ahoraLima().ts, quienSoy(req));
     if (c.error) return res.status(400).json({ success: false, message: c.error });
     await guardarExpediente(v.codigo_cv, c.set, quienSoy(req));
-    res.json({ success: true, fila: exped.aFila(await ventaMoto(req.params.cv), ahoraLima().ts.slice(0, 10)) });
+    res.json({ success: true, fila: exped.aFila(await ventaMoto(req.params.cv, sqlDe(req)), ahoraLima().ts.slice(0, 10)) });
   } catch (e) { console.error('❌ POST /expedientes-moto/:cv/verificar', e); res.status(500).json({ success: false, message: 'No se pudo guardar.' }); }
 });
 
