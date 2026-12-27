@@ -294,8 +294,20 @@ const VENTAS_SELECT = [...VENTAS_COLS, 'fecha_cv', 'fecha_af', 'updated_at', 'cr
   'atrib_fuente_sede', 'atrib_sede_manual'].join(', ');
 
 let ventasSchemaLista = false;
+// ¿La tabla ya tiene todas estas columnas? Se consulta el catálogo (no toma locks). Así el DDL
+// (ALTER TABLE pide un lock exclusivo sobre `ventas`) solo corre cuando de verdad falta algo:
+// si corría con una carga en curso chocaba con los upserts (deadlock en el arranque del
+// 27-dic-2026) y cada bloque de la carga volvía a intentar el DDL y se quedaba esperando.
+async function tieneColumnas(tabla, cols) {
+  const { rows } = await pgPool.query(
+    `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`, [tabla]);
+  const hay = new Set(rows.map(r => r.column_name));
+  return cols.every(c => hay.has(c));
+}
 async function ensureVentasSchema() {
   if (!pgPool || ventasSchemaLista) return;
+  if (await tieneColumnas('ventas', ['codigo_cv', 'tipo_cliente', 'tipo_credito', ...VENTAS_EXTRA.map(e => e[0])])
+      && await tieneColumnas('ventas_cargas', ['id'])) { ventasSchemaLista = true; return; }
   await pgPool.query(`
     CREATE TABLE IF NOT EXISTS ventas (
       codigo_cv            BIGINT       PRIMARY KEY,
@@ -1186,6 +1198,8 @@ let ventasAtribLista = false;
 async function ensureAtribVentas() {
   if (ventasAtribLista) return;
   await ensureVentasSchema();
+  if (await tieneColumnas('ventas', ['asesor_venta', 'atrib_contacto', 'atrib_tipo_cliente', 'atrib_tipo_base',
+    'asesor_manual', 'atrib_extranjero'])) { ventasAtribLista = true; return; }
   await pgPool.query(`ALTER TABLE ventas ADD COLUMN IF NOT EXISTS asesor_venta       TEXT`);
   await pgPool.query(`ALTER TABLE ventas ADD COLUMN IF NOT EXISTS atrib_contacto     TEXT`);
   await pgPool.query(`ALTER TABLE ventas ADD COLUMN IF NOT EXISTS atrib_tipo_cliente TEXT`);
