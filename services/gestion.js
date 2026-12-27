@@ -13,6 +13,7 @@ const { aplicarSeguridad, leerCuerpo, esFotoNueva, esRutaFoto, esDestinoPush, cr
 const { aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede, cuerpoDeSuEquipo, tiendasDeJefatura } = require('./_alcance');
 const ruge = require('./_ruge');
 const panel = require('./_panel');
+const exped = require('./_expedientes');
 
 const app = express();
 const PORT = process.env.PORT || 4004;
@@ -52,6 +53,15 @@ const idsDelCuerpo = (req) => (Array.isArray(req.body?.ids) ? req.body.ids : [])
 aplicarAlcance(app, [
   { ruta: ['/health', '/recordatorios/mios', '/recordatorios/stream', '/push/clave-publica', '/cronograma/marcas'], modulos: ['*'], libre: true },   // propios de la sesión
   { ruta: '/mis-agendamientos', modulos: ['mi-panel'], libre: true },   // solo los del asesor de la sesión
+  // Expedientes de motos: el asesor ve y marca solo los suyos (sale de la sesión); la jefatura Realzza
+  // ve y verifica los de sus tiendas.
+  { ruta: '/expedientes-moto/mios', modulos: ['mi-panel'], libre: true },
+  { ruta: '/expedientes-moto/:cv', metodo: 'POST', modulos: ['mi-panel'],
+    antes: async (req, ctx) => ctx.esMio(await vendedorDeVentaMoto(req.params.cv || req.path.split('/').pop())) },
+  { ruta: '/expedientes-moto', modulos: ['panel-supervisor'], jefaturaRz: true, tiendaCap: true,
+    forma: (d, ctx) => { const rows = ctx.propio ? [] : d.rows.filter(r => ctx.global || ctx.sedeOk(r.tienda, true)); return { ...d, rows, vendedores: exped.resumenPorVendedor(rows) }; } },
+  { ruta: '/expedientes-moto/:cv/verificar', metodo: 'POST', modulos: ['panel-supervisor'], jefaturaRz: true, tiendaCap: true,
+    antes: async (req, ctx) => !ctx.propio && (ctx.global || ctx.sedeOk(exped.tiendaDeSede(await sedeDeVentaMoto(req.path.split('/')[2])), true)) },
   { ruta: ['/recordatorios/:id/visto', '/push/suscribir', '/push/desuscribir', '/push/prueba', '/cronograma/marcas'], metodo: 'POST', modulos: ['*'] },
   { ruta: '/push/suscripciones', modulos: ['cierre-diario-realzza'], jefaturaRz: true,
     forma: (d, ctx) => (ctx.propio ? [] : d.filter(x => ctx.global || (x.tiendas || []).some(t => ctx.sedeOk(t, true)))) },
@@ -2131,6 +2141,108 @@ app.get('/mis-agendamientos', async (req, res) => {
     console.error('❌ GET /mis-agendamientos:', e);
     res.status(500).json({ success: false, message: 'No se pudieron obtener tus agendamientos.' });
   }
+});
+
+// ── Expedientes de motos (Realzza) ──────────────────────────────────────────
+// El asesor marca los 4 pasos de cada moto que vendió (ver _expedientes.js); la jefatura de la
+// tienda lo verifica u observa desde el Panel del supervisor. Solo checks, sin archivos.
+let expedSchemaOk = false;
+async function ensureExpedientesSchema() {
+  if (expedSchemaOk) return;
+  await pgPool.query(`CREATE TABLE IF NOT EXISTS expedientes_moto (
+    codigo_cv bigint PRIMARY KEY, banc_en timestamp, docs_en timestamp, inmat_en timestamp,
+    entregado_en timestamp, verificado_en timestamp, verificado_por text, casado boolean,
+    docs jsonb NOT NULL DEFAULT '{}'::jsonb, observacion text, actualizado_por text, actualizado_en timestamp)`);
+  expedSchemaOk = true;
+}
+const EXP_TS = (c) => `to_char(e.${c}, 'YYYY-MM-DD HH24:MI') AS ${c}`;
+const EXP_SQL = `
+  SELECT v.codigo_cv, to_char(v.fecha_cv, 'YYYY-MM-DD') AS fecha_cv, UPPER(TRIM(v.vendedor)) AS vendedor, v.sede, v.productos,
+         v.tipo_producto, v.entidad, v.monto_consolidado, v.cuota_inicial, v.doc_identidad,
+         ${['banc_en', 'docs_en', 'inmat_en', 'entregado_en', 'verificado_en'].map(EXP_TS).join(', ')},
+         e.casado, COALESCE(e.docs, '{}'::jsonb) AS docs, e.observacion, e.verificado_por
+    FROM ventas_realzza v LEFT JOIN expedientes_moto e ON e.codigo_cv = v.codigo_cv
+   WHERE v.tipo_producto ILIKE '%MOTO%' AND v.fecha_cv >= '${exped.DESDE}'
+     AND UPPER(COALESCE(v.estado_venta, '')) NOT LIKE '%NOTA DE%' AND UPPER(COALESCE(v.estado_venta, '')) NOT LIKE '%INCAUTA%'
+     AND UPPER(COALESCE(v.estado_venta, '')) NOT LIKE '%ANULAD%'`;
+const cvValido = (v) => /^\d{1,12}$/.test(String(v || '')) ? String(v) : null;
+async function ventaMoto(cv) {
+  if (!cvValido(cv)) return null;
+  await ensureExpedientesSchema();
+  return (await pgPool.query(`${EXP_SQL} AND v.codigo_cv = $1`, [cvValido(cv)])).rows[0] || null;
+}
+const vendedorDeVentaMoto = async (cv) => (await ventaMoto(cv))?.vendedor || '';
+const sedeDeVentaMoto = async (cv) => (await ventaMoto(cv))?.sede || '';
+async function guardarExpediente(cv, set, quien) {
+  const cols = Object.keys(set).filter(c => ['banc_en', 'docs_en', 'inmat_en', 'entregado_en', 'verificado_en', 'verificado_por', 'casado', 'docs', 'observacion'].includes(c));
+  const vals = cols.map(c => (c === 'docs' ? JSON.stringify(set[c]) : set[c]));
+  await pgPool.query(
+    `INSERT INTO expedientes_moto (codigo_cv, ${cols.join(', ')}, actualizado_por, actualizado_en)
+     VALUES ($1, ${cols.map((_, i) => `$${i + 2}`).join(', ')}, $${cols.length + 2}, $${cols.length + 3})
+     ON CONFLICT (codigo_cv) DO UPDATE SET ${cols.map(c => `${c} = EXCLUDED.${c}`).join(', ')},
+       actualizado_por = EXCLUDED.actualizado_por, actualizado_en = EXCLUDED.actualizado_en`,
+    [cv, ...vals, quien, ahoraLima().ts]);
+}
+const quienSoy = (req) => String(req.usuario?.nombre || req.usuario?.usuario || '').trim();
+
+// GET /expedientes-moto/mios → las motos del asesor de la sesión: pendientes y las verificadas de los últimos 30 días
+app.get('/expedientes-moto/mios', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const admin = String(req.usuario?.rol || '').trim().toLowerCase() === 'admin';
+  const asesor = admin && req.query.asesor ? String(req.query.asesor).toUpperCase().trim() : vendedorDeSesion(req);
+  const hoy = ahoraLima().ts.slice(0, 10);
+  if (!asesor) return res.json({ hoy, plazo: exped.PLAZO_DIAS, rows: [] });
+  try {
+    await ensureExpedientesSchema();
+    const desde = exped.sumarDias(hoy, -30);
+    const { rows } = await pgPool.query(`${EXP_SQL} AND UPPER(TRIM(v.vendedor)) = $1
+      AND (e.verificado_en IS NULL OR e.verificado_en >= $2::date) ORDER BY v.fecha_cv`, [asesor, desde]);
+    res.json({ hoy, plazo: exped.PLAZO_DIAS, rows: rows.map(r => exped.aFila(r, hoy)) });
+  } catch (e) { console.error('❌ GET /expedientes-moto/mios', e); res.status(500).json({ success: false, message: 'No se pudieron obtener tus expedientes.' }); }
+});
+
+// POST /expedientes-moto/:cv  { paso, hecho } | { casado } | { doc, ok } | { entregar } → marca del asesor
+app.post('/expedientes-moto/:cv', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    const v = await ventaMoto(req.params.cv);
+    if (!v) return res.status(404).json({ success: false, message: 'Esa venta de moto no existe.' });
+    const c = exped.cambioDelAsesor(v, req.body, ahoraLima().ts);
+    if (c.error) return res.status(400).json({ success: false, message: c.error });
+    await guardarExpediente(v.codigo_cv, c.set, quienSoy(req));
+    res.json({ success: true, fila: exped.aFila(await ventaMoto(req.params.cv), ahoraLima().ts.slice(0, 10)) });
+  } catch (e) { console.error('❌ POST /expedientes-moto/:cv', e); res.status(500).json({ success: false, message: 'No se pudo guardar.' }); }
+});
+
+// GET /expedientes-moto?anio=&mes= → jefatura: motos facturadas ese mes + las de meses anteriores aún sin verificar
+app.get('/expedientes-moto', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const hoy = ahoraLima().ts.slice(0, 10);
+  const anio = parseInt(req.query.anio, 10) || +hoy.slice(0, 4), mes = parseInt(req.query.mes, 10) || +hoy.slice(5, 7);
+  if (mes < 1 || mes > 12 || anio < 2026 || anio > 2100) return res.status(400).json({ success: false, message: 'Mes inválido.' });
+  try {
+    await ensureExpedientesSchema();
+    const ini = `${anio}-${String(mes).padStart(2, '0')}-01`, fin = exped.sumarDias(mes === 12 ? `${anio + 1}-01-01` : `${anio}-${String(mes + 1).padStart(2, '0')}-01`, 0);
+    const { rows } = await pgPool.query(`${EXP_SQL} AND ((v.fecha_cv >= $1::date AND v.fecha_cv < $2::date)
+      OR (v.fecha_cv < $1::date AND e.verificado_en IS NULL)) ORDER BY v.fecha_cv`, [ini, fin]);
+    const filas = rows.map(r => exped.aFila(r, hoy));
+    res.json({ hoy, anio, mes, plazo: exped.PLAZO_DIAS, rows: filas, vendedores: exped.resumenPorVendedor(filas) });
+  } catch (e) { console.error('❌ GET /expedientes-moto', e); res.status(500).json({ success: false, message: 'No se pudieron obtener los expedientes.' }); }
+});
+
+// POST /expedientes-moto/:cv/verificar  { ok: true } | { ok: false, observacion } → visto bueno de la jefatura
+app.post('/expedientes-moto/:cv/verificar', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    const v = await ventaMoto(req.params.cv);
+    if (!v) return res.status(404).json({ success: false, message: 'Esa venta de moto no existe.' });
+    const c = exped.cambioDelJefe(v, req.body, ahoraLima().ts, quienSoy(req));
+    if (c.error) return res.status(400).json({ success: false, message: c.error });
+    await guardarExpediente(v.codigo_cv, c.set, quienSoy(req));
+    res.json({ success: true, fila: exped.aFila(await ventaMoto(req.params.cv), ahoraLima().ts.slice(0, 10)) });
+  } catch (e) { console.error('❌ POST /expedientes-moto/:cv/verificar', e); res.status(500).json({ success: false, message: 'No se pudo guardar.' }); }
 });
 
 // ── Recordatorios EN VIVO (Server-Sent Events) ──────────────────────────────
