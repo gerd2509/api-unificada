@@ -11,6 +11,9 @@
 // ─────────────────────────────────────────────────────────────────────────────
 const META_DIA = 2;
 const DESDE = '2027-01-02';            // empieza a contar con la evaluación de enero
+// VISTA PREVIA (pedido del usuario, 30-dic-2026): estas tiendas ven la tarjeta en Mi Panel antes de
+// DESDE para probarla (no cuenta). Para DESACTIVARLA dejar la lista vacía: [].
+const VISTA_PREVIA = ['REALZZA'];      // REALZZA = Chiclayo
 const MOTIVOS = [
   'No se ve la fecha u hora',
   'La fecha no es de hoy',
@@ -98,4 +101,4 @@ function resumenDia(roster, filasDia) {
   });
 }
 
-module.exports = { META_DIA, DESDE, MOTIVOS, ESTADOS, tiendaDeSede, esEnlace, puedeSubir, revision, aFila, conteoPorDia, unirGestion, resumenDia };
+module.exports = { META_DIA, DESDE, VISTA_PREVIA, MOTIVOS, ESTADOS, tiendaDeSede, esEnlace, puedeSubir, revision, aFila, conteoPorDia, unirGestion, resumenDia };

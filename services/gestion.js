@@ -2297,10 +2297,11 @@ app.get('/publicaciones-mp/mias', async (req, res) => {
   res.set('Cache-Control', 'no-store');
   if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
   const hoy = hoyLimaIso(), asesor = vendedorDeSesion(req).replace(/\s+/g, ' ');
-  const base = { hoy, desde: pubmp.DESDE, meta: pubmp.META_DIA };
+  const base = { hoy, desde: pubmp.DESDE, meta: pubmp.META_DIA, vistaPrevia: false };
   if (!asesor) return res.json({ ...base, rows: [] });
   try {
     await ensurePublicacionesSchema();
+    if (hoy < pubmp.DESDE && pubmp.VISTA_PREVIA.length) base.vistaPrevia = pubmp.VISTA_PREVIA.includes(await tiendaDeAsesor(asesor, req.usuario?.sede));
     const { rows } = await pgPool.query(`SELECT ${PUB_COLS} FROM publicaciones_mp
       WHERE asesor = $1 AND fecha >= $2::date - 6 ORDER BY fecha DESC, id`, [asesor, hoy]);
     res.json({ ...base, rows: await conFoto(rows, hoy) });
