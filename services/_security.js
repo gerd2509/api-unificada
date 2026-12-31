@@ -273,7 +273,8 @@ function leerCuerpo(limite) {
 // ── Fotos en Storage. La ruta se arma con la clave maestra de Supabase: solo se aceptan las que
 // genera el propio servidor ("123/0.jpg", "auditoria-kommo/45/0-1700000000000.jpg"), nunca "../". ──
 const esFotoNueva = (v) => typeof v === 'string' && /^data:image\/\w+;base64,/.test(v);
-const esRutaFoto = (v) => typeof v === 'string' && /^(?:auditoria-kommo\/)?\d+\/[\w-]+\.\w+$/.test(v);
+const esRutaFoto = (v) => typeof v === 'string' && (/^(?:auditoria-kommo\/)?\d+\/[\w-]+\.\w+$/.test(v)
+  || /^publicaciones-mp\/\d{4}-\d{2}-\d{2}\/[\w-]+\.\w+$/.test(v));   // capturas de Market Place
 
 /** Dirección de avisos push: solo los servicios de los navegadores (Chrome/Edge/Android, Firefox, Safari). */
 function esDestinoPush(v) {

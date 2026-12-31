@@ -9,11 +9,12 @@
 require('dotenv').config();
 const express = require('express');
 const compression = require('compression');
-const { aplicarSeguridad, leerCuerpo, esFotoNueva, esRutaFoto, esDestinoPush, crearRequireAuth, firmarTokenServicio, aplicarReglas, bloquearRegistroNocturno } = require('./_security');
+const { aplicarSeguridad, leerCuerpo, esFotoNueva, esRutaFoto, esDestinoPush, crearRequireAuth, firmarTokenServicio, aplicarReglas, bloquearRegistroNocturno, fueraDeHorarioRegistro } = require('./_security');
 const { aplicarAlcance, registroPropio, filaPropia, cuerpoDeSuSede, cuerpoDeSuEquipo, tiendasDeJefatura } = require('./_alcance');
 const ruge = require('./_ruge');
 const panel = require('./_panel');
 const exped = require('./_expedientes');
+const pubmp = require('./_publicaciones');
 
 const app = express();
 const PORT = process.env.PORT || 4004;
@@ -62,6 +63,16 @@ aplicarAlcance(app, [
     forma: (d, ctx) => { const rows = ctx.propio ? [] : d.rows.filter(r => ctx.global || ctx.sedeOk(r.tienda, true)); return { ...d, rows, vendedores: exped.resumenPorVendedor(rows) }; } },
   { ruta: '/expedientes-moto/:cv/verificar', metodo: 'POST', modulos: ['panel-supervisor'], jefaturaRz: true, tiendaCap: true,
     antes: async (req, ctx) => !ctx.propio && (ctx.global || ctx.sedeOk(exped.tiendaDeSede(await sedeDeVentaMoto(req.path.split('/')[2])), true)) },
+  // Publicaciones en Market Place: el asesor sube sus capturas (sale de la sesión); la jefatura
+  // Realzza ve y valida las de sus tiendas.
+  { ruta: '/publicaciones-mp/mias', modulos: ['mi-panel'], libre: true },
+  { ruta: '/publicaciones-mp', metodo: 'POST', modulos: ['mi-panel'], libre: true },
+  { ruta: '/publicaciones-mp/:id', metodo: 'DELETE', modulos: ['mi-panel'],
+    antes: async (req, ctx) => ctx.esMio((await publicacionMp(req.path.split('/').pop()))?.asesor) },
+  { ruta: '/publicaciones-mp', modulos: ['panel-supervisor'], jefaturaRz: true, tiendaCap: true,
+    forma: (d, ctx) => { const ok = (x) => !ctx.propio && (ctx.global || ctx.sedeOk(x.tienda, true)); return { ...d, rows: d.rows.filter(ok), equipo: d.equipo.filter(ok) }; } },
+  { ruta: '/publicaciones-mp/:id/revisar', metodo: 'POST', modulos: ['panel-supervisor'], jefaturaRz: true, tiendaCap: true,
+    antes: async (req, ctx) => { const r = await publicacionMp(req.path.split('/')[2]); return !!r && !ctx.propio && (ctx.global || ctx.sedeOk(r.tienda, true)); } },
   { ruta: ['/recordatorios/:id/visto', '/push/suscribir', '/push/desuscribir', '/push/prueba', '/cronograma/marcas'], metodo: 'POST', modulos: ['*'] },
   { ruta: '/push/suscripciones', modulos: ['cierre-diario-realzza'], jefaturaRz: true,
     forma: (d, ctx) => (ctx.propio ? [] : d.filter(x => ctx.global || (x.tiendas || []).some(t => ctx.sedeOk(t, true)))) },
@@ -2251,6 +2262,134 @@ app.post('/expedientes-moto/:cv/verificar', async (req, res) => {
   } catch (e) { console.error('❌ POST /expedientes-moto/:cv/verificar', e); res.status(500).json({ success: false, message: 'No se pudo guardar.' }); }
 });
 
+// ── Publicaciones en Market Place (Realzza) ─────────────────────────────────
+// 2 al día por asesor, con captura como constancia (reglas en _publicaciones.js). La captura va al
+// bucket privado (igual que las fotos del supervisor); se ve con URL firmada temporal.
+let pubSchemaOk = false;
+async function ensurePublicacionesSchema() {
+  if (pubSchemaOk) return;
+  await pgPool.query(`CREATE TABLE IF NOT EXISTS publicaciones_mp (
+    id bigserial PRIMARY KEY, fecha date NOT NULL, asesor text NOT NULL, tienda text, foto text NOT NULL,
+    hash text NOT NULL, enlace text, archivo_en text, subido_en timestamp NOT NULL,
+    estado text NOT NULL DEFAULT 'PENDIENTE', motivo text, revisado_por text, revisado_en timestamp);
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_pubmp_hash ON publicaciones_mp (hash);
+    CREATE INDEX IF NOT EXISTS ix_pubmp_fecha ON publicaciones_mp (fecha, asesor);`);
+  pubSchemaOk = true;
+}
+const PUB_COLS = `id, fecha::text AS fecha, asesor, tienda, foto, enlace, archivo_en,
+  to_char(subido_en, 'YYYY-MM-DD HH24:MI:SS') AS subido_en, estado, motivo, revisado_por,
+  to_char(revisado_en, 'YYYY-MM-DD HH24:MI') AS revisado_en`;
+async function publicacionMp(id) {
+  if (!/^\d{1,15}$/.test(String(id || ''))) return null;
+  await ensurePublicacionesSchema();
+  return (await pgPool.query(`SELECT ${PUB_COLS} FROM publicaciones_mp WHERE id = $1`, [String(id)])).rows[0] || null;
+}
+const conFoto = async (filas, hoy) => Promise.all(filas.map(async r => ({ ...pubmp.aFila(r, hoy), foto: await urlFirmada(r.foto) })));
+// Tienda del asesor según el CAP (activo, Realzza); si no figura, la de su usuario.
+async function tiendaDeAsesor(asesor, sedeUsuario) {
+  const { rows } = await pgPool.query(`SELECT sede FROM cap_asesores WHERE UPPER(regexp_replace(TRIM(vendedor), '\\s+', ' ', 'g')) = $1
+    AND UPPER(TRIM(estado)) = 'ACTIVO' AND sede ILIKE 'REALZZA%' ORDER BY id DESC LIMIT 1`, [asesor]);
+  return pubmp.tiendaDeSede(rows[0]?.sede || sedeUsuario);
+}
+
+// GET /publicaciones-mp/mias → las del asesor de la sesión de los últimos 7 días
+app.get('/publicaciones-mp/mias', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const hoy = hoyLimaIso(), asesor = vendedorDeSesion(req).replace(/\s+/g, ' ');
+  const base = { hoy, desde: pubmp.DESDE, meta: pubmp.META_DIA };
+  if (!asesor) return res.json({ ...base, rows: [] });
+  try {
+    await ensurePublicacionesSchema();
+    const { rows } = await pgPool.query(`SELECT ${PUB_COLS} FROM publicaciones_mp
+      WHERE asesor = $1 AND fecha >= $2::date - 6 ORDER BY fecha DESC, id`, [asesor, hoy]);
+    res.json({ ...base, rows: await conFoto(rows, hoy) });
+  } catch (e) { console.error('❌ GET /publicaciones-mp/mias', e); res.status(500).json({ success: false, message: 'No se pudieron obtener tus publicaciones.' }); }
+});
+
+// POST /publicaciones-mp { foto: data:image/...;base64, enlace?, archivo_en? } → sube la captura de HOY
+app.post('/publicaciones-mp', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const asesor = vendedorDeSesion(req).replace(/\s+/g, ' ');
+  if (!asesor) return res.status(400).json({ success: false, message: 'Tu usuario no está vinculado a un asesor.' });
+  if (fueraDeHorarioRegistro(req.usuario)) return res.status(403).json({ success: false, fueraDeHorario: true, message: 'Desde las 9:00 p. m. ya no se registran publicaciones.' });
+  const b = req.body || {};
+  if (!esFotoNueva(b.foto)) return res.status(400).json({ success: false, message: 'Adjunta la captura de la publicación (imagen).' });
+  const bytes = Buffer.from(String(b.foto).split(',')[1] || '', 'base64');
+  if (bytes.length < 2000) return res.status(400).json({ success: false, message: 'La imagen no se pudo leer.' });
+  if (bytes.length > 6 * 1024 * 1024) return res.status(413).json({ success: false, message: 'La imagen es demasiado grande.' });
+  const enlace = String(b.enlace || '').trim();
+  if (enlace && !pubmp.esEnlace(enlace)) return res.status(400).json({ success: false, message: 'El enlace no es válido (debe empezar con http).' });
+  const archivoEn = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(String(b.archivo_en || '')) ? String(b.archivo_en) : null;
+  try {
+    await ensurePublicacionesSchema();
+    const ahora = ahoraLima().ts, hoy = ahora.slice(0, 10);
+    const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+    const rep = await pgPool.query('SELECT asesor, fecha::text AS fecha FROM publicaciones_mp WHERE hash = $1', [hash]);
+    if (rep.rows.length) return res.status(409).json({ success: false, message: 'Esa captura ya se subió antes. Sube la captura de una publicación nueva.' });
+    const delDia = (await pgPool.query('SELECT estado FROM publicaciones_mp WHERE asesor = $1 AND fecha = $2', [asesor, hoy])).rows;
+    const p = pubmp.puedeSubir(delDia);
+    if (p.error) return res.status(400).json({ success: false, message: p.error });
+    const tienda = await tiendaDeAsesor(asesor, req.usuario?.sede);
+    const ruta = await subirFoto(b.foto, `publicaciones-mp/${hoy}`, crypto.randomUUID());
+    const { rows } = await pgPool.query(`INSERT INTO publicaciones_mp (fecha, asesor, tienda, foto, hash, enlace, archivo_en, subido_en)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING ${PUB_COLS}`, [hoy, asesor, tienda, ruta, hash, enlace || null, archivoEn, ahora]);
+    res.json({ success: true, fila: (await conFoto(rows, hoy))[0] });
+  } catch (e) {
+    if (e.code === '23505') return res.status(409).json({ success: false, message: 'Esa captura ya se subió antes.' });
+    console.error('❌ POST /publicaciones-mp', e); res.status(500).json({ success: false, message: 'No se pudo subir la captura.' });
+  }
+});
+
+// DELETE /publicaciones-mp/:id → el asesor quita una suya PENDIENTE de hoy (se equivocó de imagen)
+app.delete('/publicaciones-mp/:id', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    const r = await publicacionMp(req.params.id);
+    if (!r) return res.status(404).json({ success: false, message: 'Esa publicación no existe.' });
+    if (r.estado !== pubmp.ESTADOS.PEND || r.fecha !== hoyLimaIso()) return res.status(400).json({ success: false, message: 'Solo puedes quitar una captura de hoy que tu jefe aún no revisó.' });
+    await pgPool.query('DELETE FROM publicaciones_mp WHERE id = $1', [r.id]);
+    if (storageOn() && esRutaFoto(r.foto)) {
+      fetch(`${SB_URL}/storage/v1/object/${FOTOS_BUCKET}/${r.foto}`, { method: 'DELETE', headers: sbHeaders() }).catch(() => {});
+    }
+    res.json({ success: true });
+  } catch (e) { console.error('❌ DELETE /publicaciones-mp/:id', e); res.status(500).json({ success: false, message: 'No se pudo quitar.' }); }
+});
+
+// GET /publicaciones-mp?fecha= → jefatura: las del día + las pendientes de días anteriores (31 días) + equipo del día
+app.get('/publicaciones-mp', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const hoy = hoyLimaIso();
+  const fecha = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.fecha || '')) && req.query.fecha <= hoy ? String(req.query.fecha) : hoy;
+  try {
+    await ensurePublicacionesSchema();
+    const [filas, cap] = await Promise.all([
+      pgPool.query(`SELECT ${PUB_COLS} FROM publicaciones_mp WHERE fecha = $1
+        OR (estado = 'PENDIENTE' AND fecha < $1 AND fecha >= $1::date - 31) ORDER BY fecha, asesor, id`, [fecha]),
+      pgPool.query(`SELECT DISTINCT ON (1) UPPER(regexp_replace(TRIM(vendedor), '\\s+', ' ', 'g')) AS asesor, sede
+        FROM cap_asesores WHERE UPPER(TRIM(estado)) = 'ACTIVO' AND sede ILIKE 'REALZZA%' ORDER BY 1, id DESC`),
+    ]);
+    const rows = await conFoto(filas.rows, hoy);
+    const roster = cap.rows.filter(a => !panel.FUERA_DEL_PANEL.includes(a.asesor)).map(a => ({ asesor: a.asesor, tienda: pubmp.tiendaDeSede(a.sede) }));
+    res.json({ hoy, fecha, desde: pubmp.DESDE, meta: pubmp.META_DIA, motivos: pubmp.MOTIVOS, rows,
+      equipo: pubmp.resumenDia(roster, rows.filter(r => r.fecha === fecha)) });
+  } catch (e) { console.error('❌ GET /publicaciones-mp', e); res.status(500).json({ success: false, message: 'No se pudieron obtener las publicaciones.' }); }
+});
+
+// POST /publicaciones-mp/:id/revisar { ok: true } | { ok: false, motivo } | { deshacer: true } → jefatura
+app.post('/publicaciones-mp/:id/revisar', async (req, res) => {
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  try {
+    const r = await publicacionMp(req.params.id);
+    const c = pubmp.revision(r, req.body, ahoraLima().ts, quienSoy(req));
+    if (c.error) return res.status(r ? 400 : 404).json({ success: false, message: c.error });
+    const { rows } = await pgPool.query(`UPDATE publicaciones_mp SET estado = $2, motivo = $3, revisado_por = $4, revisado_en = $5
+      WHERE id = $1 RETURNING ${PUB_COLS}`, [r.id, c.set.estado, c.set.motivo, c.set.revisado_por, c.set.revisado_en]);
+    res.json({ success: true, fila: (await conFoto(rows, hoyLimaIso()))[0] });
+  } catch (e) { console.error('❌ POST /publicaciones-mp/:id/revisar', e); res.status(500).json({ success: false, message: 'No se pudo guardar.' }); }
+});
+
 // ── Recordatorios EN VIVO (Server-Sent Events) ──────────────────────────────
 // El panel del asesor deja abierta una conexión y aquí se le empuja el recordatorio
 // apenas Pulso lo crea (≈ 3 s), en vez de esperar a la próxima consulta. Un solo
@@ -2912,7 +3051,11 @@ app.get('/ruge/gestion-mes', async (req, res) => {
           FROM gestion_kommo WHERE UPPER(canal) = 'REALZZA' AND UPPER(TRIM(motivo_interes)) = $3 AND marca_temporal >= $1::date AND marca_temporal < $2::date
         ORDER BY ts`, [desdeAg, hasta, panel.AGENDAR]),
     ]);
-    res.json(panel.gestionPorDia(registros.rows, agendas.rows, ini, hasta));
+    // 5ª meta: publicaciones en Market Place validadas por la jefatura (2 al día).
+    await ensurePublicacionesSchema();
+    const pubs = await pgPool.query(`SELECT fecha::text AS fecha, asesor, estado FROM publicaciones_mp
+      WHERE fecha >= $1::date AND fecha <= $2::date`, [ini, hasta]);
+    res.json(pubmp.unirGestion(panel.gestionPorDia(registros.rows, agendas.rows, ini, hasta), pubmp.conteoPorDia(pubs.rows)));
   } catch (e) { console.error('❌ GET /ruge/gestion-mes', e); res.status(500).json({ success: false, message: 'No se pudo obtener la gestión del mes.' }); }
 });
 
