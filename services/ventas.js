@@ -1153,7 +1153,7 @@ function registrarCanal(canal, ruta) {
            LEFT JOIN mapa m ON UPPER(TRIM(g.asesor_contact)) = m.nombre`;
         sinDerivExpr = '(grz.marca_temporal IS NULL AND (v.anio_cv > 2026 OR (v.anio_cv = 2026 AND v.mes_cv >= 8)))';
         tipoBaseExpr = `COALESCE(NULLIF(r.tipo_base,''),
-                  CASE WHEN m.cc IS NOT NULL AND UPPER(COALESCE(v.vendedor,'')) NOT LIKE '%BERNAL BAZAN BRENDA%' THEN 'CALL' END,
+                  CASE WHEN m.cc IS NOT NULL AND UPPER(COALESCE(v.vendedor,'')) NOT LIKE '%BERNAL BAZAN BRENDA%' AND UPPER(TRIM(g.asesor_contact)) <> UPPER(TRIM(COALESCE(v.vendedor,''))) THEN 'CALL' END,
                   NULLIF(grz.tipo_base,''))`;
       }
 
@@ -2112,7 +2112,7 @@ app.get('/ventas-realzza/modulo', async (req, res) => {
              COALESCE(r.extranjero, false) AS extranjero,
              COALESCE(r.asesor_manual, false) AS asesor_manual,
              COALESCE(NULLIF(r.tipo_base,''),
-               CASE WHEN m.cc IS NOT NULL AND UPPER(COALESCE(v.vendedor,'')) NOT LIKE '%BERNAL BAZAN BRENDA%' THEN 'CALL' END,
+               CASE WHEN m.cc IS NOT NULL AND UPPER(COALESCE(v.vendedor,'')) NOT LIKE '%BERNAL BAZAN BRENDA%' AND UPPER(TRIM(g.asesor_contact)) <> UPPER(TRIM(COALESCE(v.vendedor,''))) THEN 'CALL' END,
                NULLIF(grz.tipo_base, '')) AS tipo_base
       FROM ventas v
       LEFT JOIN ventas_realzza r ON r.codigo_cv = v.codigo_cv
@@ -2258,7 +2258,7 @@ app.get('/ventas-realzza/motos-fuente', async (req, res) => {
         SELECT v.codigo_cv, v.estado_venta, v.anio_cv, v.mes_cv, v.anio_af, v.mes_af, v.fecha_cv,
           regexp_replace(COALESCE(v.doc_identidad,''), '\\D', '', 'g') AS dni,
           COALESCE(NULLIF(r.tipo_base,''),
-            CASE WHEN m.cc IS NOT NULL AND UPPER(COALESCE(v.vendedor,'')) NOT LIKE '%BERNAL BAZAN BRENDA%' THEN 'CALL' END,
+            CASE WHEN m.cc IS NOT NULL AND UPPER(COALESCE(v.vendedor,'')) NOT LIKE '%BERNAL BAZAN BRENDA%' AND UPPER(TRIM(g.asesor_contact)) <> UPPER(TRIM(COALESCE(v.vendedor,''))) THEN 'CALL' END,
             NULLIF(grz.tipo_base, '')) AS tipo_base
         FROM ventas v
         LEFT JOIN ventas_realzza r ON r.codigo_cv = v.codigo_cv
