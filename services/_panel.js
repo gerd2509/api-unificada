@@ -11,11 +11,13 @@
 //   · Un proceso que todavía no empieza queda fuera del promedio.
 // ─────────────────────────────────────────────────────────────────────────────
 const ruge = require('./_ruge');
+const pubmp = require('./_publicaciones');
 
 const REPORTES_DIA = 29;                 // ítems de CRONOGRAMA_REALZZA (cierre-diario.service.ts)
 const META_RELLAMADAS = 30;
 const META_MOTOS = 12;
-const METAS_GESTION = { llamadas: 30, agenda: 5, market: 5, kommo: 2 };
+// publicaciones = capturas de Market Place validadas por la jefatura (desde pubmp.DESDE).
+const METAS_GESTION = { llamadas: 30, agenda: 5, market: 5, kommo: 2, publicaciones: pubmp.META_DIA };
 const HORA_CIERRE = '20:30';
 const MEDIR_DESDE = '2026-12-03';        // los checks del cronograma se guardan desde este día
 const SEGUIMIENTO_DESDE = ruge.SUPERVISION_DESDE;
@@ -130,7 +132,9 @@ async function gestionDeHoy(q, hoy) {
          FROM gestion_kommo WHERE UPPER(canal) = 'REALZZA' AND UPPER(TRIM(motivo_interes)) = $3 AND marca_temporal >= $1::date AND marca_temporal < $2::date
        ORDER BY ts`, [desde, hoy, AGENDAR]),
   ]);
-  return contarGestion(registros, agendas, hoy);
+  // Publicaciones del día (la tabla se crea con la 1ª subida: si aún no existe, no hay ninguna).
+  const pubs = await q(`SELECT fecha::text AS fecha, asesor, estado FROM publicaciones_mp WHERE fecha = $1::date`, [hoy]).catch(() => []);
+  return pubmp.unirGestion(contarGestion(registros, agendas, hoy).map(g => ({ fecha: hoy, ...g })), pubmp.conteoPorDia(pubs));
 }
 
 /**
@@ -230,6 +234,7 @@ async function cargarPanel({ query, jefes, cumplimiento, motos, ahora, anio, mes
         const g = gestionDe.get(k), ev = semTienda?.asesores.find(a => norm(a.vendedor) === k);
         return {
           asesor: n, llamadas: g?.llamadas || 0, agenda: g?.agenda || 0, market: g?.market || 0, kommo: g?.kommo || 0,
+          publicaciones: g?.publicaciones || 0, publicacionesPend: g?.publicacionesPend || 0,
           evaluacion: ev?.estado || null, exclusion: ev?.exclusion?.motivo || null,
           seguimiento: Object.keys(seguimiento).filter(f => f >= lunes && f <= hoy && seguimiento[f].has(k)).sort(),
         };
@@ -253,7 +258,7 @@ async function cargarPanel({ query, jefes, cumplimiento, motos, ahora, anio, mes
   return {
     hoy, ayer, hora: ahora.slice(11, 16), anio, mes, lunes, sabado: ruge.ultimoDia(lunes), diasSemana: ruge.diasSemana(lunes),
     prueba: lunes < ruge.SUPERVISION_DESDE, midiendo: lunes >= ruge.PRUEBA_DESDE, evaluacionesDesde: ruge.SUPERVISION_DESDE,
-    metas: { ...METAS_GESTION, rellamadas: META_RELLAMADAS, motos: META_MOTOS, reportes: REPORTES_DIA }, tiendas,
+    metas: { ...METAS_GESTION, publicacionesDesde: pubmp.DESDE, rellamadas: META_RELLAMADAS, motos: META_MOTOS, reportes: REPORTES_DIA }, tiendas,
   };
 }
 
