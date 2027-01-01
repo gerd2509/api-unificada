@@ -2735,6 +2735,7 @@ async function revisarCortesPush() {
     await ensurePush();
     const t = ahoraLima();                      // { ts: 'aaaa-mm-dd HH:MM:SS', ... }
     const fecha = t.ts.slice(0, 10);
+    if (ruge.FERIADOS.includes(fecha)) return;   // feriado: no se mide, no hay avisos
     const [hh, mm] = t.ts.slice(11, 16).split(':').map(Number);
     const ahora = hh * 60 + mm;
     const min = (h) => { const [a, b] = h.split(':').map(Number); return a * 60 + b; };

@@ -9,7 +9,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 const PLAZO_DIAS = 3;
 const DESDE = '2027-01-02';              // el control empieza con las ventas de este día
-const DESDE_VISTA_PREVIA = '2026-12-01'; // solo el admin: ver cómo se vería con ventas anteriores
+const DESDE_VISTA_PREVIA = DESDE;        // el admin también desde cero (antes veía desde el 1-dic-2026 como vista previa)
 
 /** Documentos del expediente. `aplica(v)` decide si se pide para esa venta. */
 const DOCUMENTOS = [

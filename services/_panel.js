@@ -32,7 +32,7 @@ const finDeMes = (anio, mes) => new Date(Date.UTC(anio, mes, 0)).toISOString().s
 
 /**
  * Días del mes de una tienda. `por[fecha]` = { reportes, controles, cierre (HH:MM o null), cierreTarde, otros }
- * estado: 'cuenta' · 'descanso' · 'sin' (sin actividad, sí cuenta) · 'hoy' · 'futuro'
+ * estado: 'cuenta' · 'descanso' · 'sin' (sin actividad, sí cuenta) · 'hoy' · 'futuro' · 'feriado' (no se mide, ruge.FERIADOS)
  */
 function diasDelMes({ anio, mes, hoy, por }) {
   const fin = finDeMes(anio, mes), out = [], descansos = new Set();
@@ -41,7 +41,7 @@ function diasDelMes({ anio, mes, hoy, por }) {
   for (; f <= fin; f = ruge.sumarDias(f, 1)) {
     const d = por[f] || {};
     const activo = !!(d.reportes || d.controles || d.cierre || d.otros);
-    let estado = f > hoy ? 'futuro' : f === hoy ? 'hoy' : activo ? 'cuenta' : 'sin';
+    let estado = f > hoy ? 'futuro' : ruge.FERIADOS.includes(f) ? 'feriado' : f === hoy ? 'hoy' : activo ? 'cuenta' : 'sin';
     if (estado === 'sin') {
       const semana = ruge.lunesDe(f);
       if (!descansos.has(semana)) { descansos.add(semana); estado = 'descanso'; }

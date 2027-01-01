@@ -18,7 +18,7 @@ e = X.estadoDe({ ...base, banc_en: '2026-12-21', docs_en: '2026-12-22', inmat_en
 ok('todo dentro de los 3 días = a tiempo', e.paso === 4 && !e.atrasado);
 e = X.estadoDe({ ...base, banc_en: 'a', docs_en: 'b', inmat_en: 'c', entregado_en: '2026-12-29' }, '2026-12-30');
 ok('entregado no queda atrasado', e.paso === 5 && !e.atrasado && e.vence === null);
-ok('inicio 2-ene-2027 y vista previa admin desde dic', X.DESDE === '2027-01-02' && X.DESDE_VISTA_PREVIA === '2026-12-01');
+ok('inicio 2-ene-2027 para todos, admin incluido (desde cero)', X.DESDE === '2027-01-02' && X.DESDE_VISTA_PREVIA === X.DESDE);
 ok('documentos: sin inicial y no casado = 7', X.documentosDe(base).length === 7);
 ok('documentos: con inicial y casado = 9', X.documentosDe({ ...base, cuota_inicial: '1500', casado: true }).length === 9);
 ok('orden: docs antes de bancarización = error', !!X.cambioDelAsesor(base, { paso: 'docs', hecho: true }, 'T').error);
