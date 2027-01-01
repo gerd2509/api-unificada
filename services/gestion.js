@@ -66,6 +66,7 @@ aplicarAlcance(app, [
   // Publicaciones en Market Place: el asesor sube sus capturas (sale de la sesión); la jefatura
   // Realzza ve y valida las de sus tiendas.
   { ruta: '/publicaciones-mp/mias', modulos: ['mi-panel'], libre: true },
+  { ruta: '/mi-ruge', modulos: ['mi-panel'], libre: true },   // Ruge Realzza: solo lo del asesor de la sesión
   { ruta: '/publicaciones-mp', metodo: 'POST', modulos: ['mi-panel'], libre: true },
   { ruta: '/publicaciones-mp/:id', metodo: 'DELETE', modulos: ['mi-panel'],
     antes: async (req, ctx) => ctx.esMio((await publicacionMp(req.path.split('/').pop()))?.asesor) },
@@ -3035,29 +3036,68 @@ app.get('/ruge/gestion-mes', async (req, res) => {
     const hoy = hoyLimaIso();
     const anio = parseInt(req.query.anio, 10) || +hoy.slice(0, 4), mes = parseInt(req.query.mes, 10) || +hoy.slice(5, 7);
     if (mes < 1 || mes > 12 || anio < 2025) return res.status(400).json({ success: false, message: 'Mes inválido.' });
+    res.json(await gestionMesRealzza(anio, mes));
+  } catch (e) { console.error('❌ GET /ruge/gestion-mes', e); res.status(500).json({ success: false, message: 'No se pudo obtener la gestión del mes.' }); }
+});
+
+// Mismo nombre sin tildes ni espacios dobles, en SQL (así compara la web con normNombre).
+const NOMBRE_SQL = (col) => `translate(UPPER(regexp_replace(TRIM(${col}), '\\s+', ' ', 'g')), 'ÁÉÍÓÚÜÑ', 'AEIOUUN')`;
+const nombreLlano = (v) => String(v || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/\s+/g, ' ').trim();
+
+/** Gestión Realzza por asesor y día del mes (hasta hoy). Con `asesor`, solo la de esa persona. */
+async function gestionMesRealzza(anio, mes, asesor = null) {
+  {
+    const hoy = hoyLimaIso();
     const ini = `${anio}-${String(mes).padStart(2, '0')}-01`;
     const fin = new Date(Date.UTC(anio, mes, 0)).toISOString().slice(0, 10);
-    if (ini > hoy) return res.json([]);
+    if (ini > hoy) return [];
     const hasta = fin < hoy ? fin : hoy;
+    const pa = asesor ? [nombreLlano(asesor)] : [];
+    const fG = asesor ? ` AND ${NOMBRE_SQL('asesor_realzza')} = $4` : '';
+    const fK = asesor ? ` AND ${NOMBRE_SQL('asesor')} = $4` : '';
     const desdeAg = mes === 1 ? `${anio - 1}-12-01` : `${anio}-${String(mes - 1).padStart(2, '0')}-01`;
     const TS = `to_char(marca_temporal, 'YYYY-MM-DD HH24:MI:SS') AS ts`;
     const [registros, agendas] = await Promise.all([
       pgPool.query(`SELECT 'G' AS fuente, id, to_char(marca_temporal, 'YYYY-MM-DD') AS fecha, UPPER(TRIM(asesor_realzza)) AS asesor, dni_cliente AS dni, celular_gestionado AS cel, estado_gestion AS estado, motivo_interes AS motivo, NULL AS mp
-          FROM gestion_realzza WHERE marca_temporal >= $1::date AND marca_temporal < $2::date + 1
+          FROM gestion_realzza WHERE marca_temporal >= $1::date AND marca_temporal < $2::date + 1${fG.replace('$4', '$3')}
         UNION ALL SELECT 'K', id, to_char(marca_temporal, 'YYYY-MM-DD'), UPPER(TRIM(asesor)), dni_cliente, celular_gestionado, estado_gestion, motivo_interes, market_place
-          FROM gestion_kommo WHERE UPPER(canal) = 'REALZZA' AND marca_temporal >= $1::date AND marca_temporal < $2::date + 1`, [ini, hasta]),
+          FROM gestion_kommo WHERE UPPER(canal) = 'REALZZA' AND marca_temporal >= $1::date AND marca_temporal < $2::date + 1${fK.replace('$4', '$3')}`, [ini, hasta, ...pa]),
       pgPool.query(`SELECT UPPER(TRIM(asesor_realzza)) AS asesor, dni_cliente AS dni, celular_gestionado AS cel, fecha_interes_agendamiento::text AS fecha, ${TS}
-          FROM gestion_realzza WHERE UPPER(TRIM(motivo_interes)) = $3 AND marca_temporal >= $1::date AND marca_temporal < $2::date
+          FROM gestion_realzza WHERE UPPER(TRIM(motivo_interes)) = $3 AND marca_temporal >= $1::date AND marca_temporal < $2::date${fG}
         UNION ALL SELECT UPPER(TRIM(asesor)), dni_cliente, celular_gestionado, fecha_interes_agend::text, ${TS}
-          FROM gestion_kommo WHERE UPPER(canal) = 'REALZZA' AND UPPER(TRIM(motivo_interes)) = $3 AND marca_temporal >= $1::date AND marca_temporal < $2::date
-        ORDER BY ts`, [desdeAg, hasta, panel.AGENDAR]),
+          FROM gestion_kommo WHERE UPPER(canal) = 'REALZZA' AND UPPER(TRIM(motivo_interes)) = $3 AND marca_temporal >= $1::date AND marca_temporal < $2::date${fK}
+        ORDER BY ts`, [desdeAg, hasta, panel.AGENDAR, ...pa]),
     ]);
     // 5ª meta: publicaciones en Market Place validadas por la jefatura (2 al día).
     await ensurePublicacionesSchema();
     const pubs = await pgPool.query(`SELECT fecha::text AS fecha, asesor, estado FROM publicaciones_mp
-      WHERE fecha >= $1::date AND fecha <= $2::date`, [ini, hasta]);
-    res.json(pubmp.unirGestion(panel.gestionPorDia(registros.rows, agendas.rows, ini, hasta), pubmp.conteoPorDia(pubs.rows)));
-  } catch (e) { console.error('❌ GET /ruge/gestion-mes', e); res.status(500).json({ success: false, message: 'No se pudo obtener la gestión del mes.' }); }
+      WHERE fecha >= $1::date AND fecha <= $2::date${asesor ? ` AND ${NOMBRE_SQL('asesor')} = $3` : ''}`, [ini, hasta, ...pa]);
+    return pubmp.unirGestion(panel.gestionPorDia(registros.rows, agendas.rows, ini, hasta), pubmp.conteoPorDia(pubs.rows));
+  }
+}
+
+// GET /mi-ruge?anio=&mes=  → Ruge Realzza del asesor de la SESIÓN (Mi Panel): su tienda, sus
+// notas semanales (solo la nota, sin comentarios) y su gestión por día. La web calcula la categoría
+// con el mismo cálculo que Evaluación de Vendedores (shared/ruge-categorias.ts).
+app.get('/mi-ruge', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
+  const hoy = hoyLimaIso(), asesor = vendedorDeSesion(req).replace(/\s+/g, ' ');
+  const anio = parseInt(req.query.anio, 10) || +hoy.slice(0, 4), mes = parseInt(req.query.mes, 10) || +hoy.slice(5, 7);
+  if (mes < 1 || mes > 12 || anio < 2025) return res.status(400).json({ success: false, message: 'Mes inválido.' });
+  if (!asesor) return res.json({ hoy, anio, mes, tienda: null, notas: [], gestion: [] });
+  try {
+    const ini = `${anio}-${String(mes).padStart(2, '0')}-01`;
+    const fin = new Date(Date.UTC(anio, mes, 0)).toISOString().slice(0, 10);
+    const [tienda, notas, gestion] = await Promise.all([
+      tiendaDeAsesor(asesor, req.usuario?.sede),
+      pgPool.query(`SELECT to_char(semana,'YYYY-MM-DD') AS semana, round((${RUGE_VARS.join(' + ')}) / 5.0, 2)::float AS nota
+        FROM ruge_evaluaciones WHERE ${NOMBRE_SQL('vendedor')} = $1 AND semana >= $2::date - 6 AND semana <= $3::date ORDER BY semana`,
+        [nombreLlano(asesor), ini, fin]),
+      gestionMesRealzza(anio, mes, asesor),
+    ]);
+    res.json({ hoy, anio, mes, tienda, notas: notas.rows, gestion });
+  } catch (e) { console.error('❌ GET /mi-ruge', e); res.status(500).json({ success: false, message: 'No se pudo obtener tu categoría.' }); }
 });
 
 // GET /ruge/supervisores?anio=&mes=  → semanas del mes, por tienda, y resumen

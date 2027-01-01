@@ -70,7 +70,7 @@ aplicarAlcance(app, [
   { ruta: ['/ventas-call/atribucion', '/ventas-call/buscar', '/ventas-realzza/atribucion', '/ventas-realzza/buscar', '/ventas-sedes/buscar'],
     modulos: ['atribucion-call'], asesor: 'vendedor', sede: 'sede' },
   { ruta: '/ventas-sedes/atribucion', modulos: ['atribucion-call', 'avance-metas', 'embudos-gestion'], asesor: 'vendedor', sede: 'sede' },
-  { ruta: '/ventas-realzza/modulo', modulos: ['ventas-campo', 'listado-kommo-realzza', 'embudos-gestion', 'seguimiento-135', 'avance-metas', 'ventas-comparativo', 'pago-bonos'],
+  { ruta: '/ventas-realzza/modulo', modulos: ['ventas-campo', 'listado-kommo-realzza', 'embudos-gestion', 'seguimiento-135', 'avance-metas', 'ventas-comparativo', 'pago-bonos', 'evaluacion-vendedor'],
     asesor: 'vendedor', sede: 'sede', cap: true },
   { ruta: '/ventas-realzza/motos-vendedor', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', cap: true,
     forma: (d, ctx, filtrar) => ({ ...d, rows: filtrar(d.rows) }) },
