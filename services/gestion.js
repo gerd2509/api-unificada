@@ -97,7 +97,7 @@ aplicarAlcance(app, [
     forma: (d, ctx) => ({ ...d, tiendas: ctx.propio ? [] : d.tiendas.filter(t => ctx.global || ctx.sedeOk(t.tienda, true)) }) },
   { ruta: '/eval-soporte', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
   { ruta: '/ruge/evaluaciones', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', sede: 'tienda', rz: true, cap: true },
-  { ruta: '/ruge/gestion-mes', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'asesor', cap: true },
+  { ruta: '/ruge/gestion-mes', modulos: ['evaluacion-vendedor', 'cierre'], tiendaCap: true, asesor: 'asesor', cap: true },
   { ruta: '/ruge/supervisores', modulos: ['evaluacion-vendedor'], tiendaCap: true,
     forma: (d, ctx) => (ctx.global && !ctx.propio ? d : ruge.soloTiendas(d, (t) => !ctx.propio && ctx.sedeOk(t, true))) },
   { ruta: '/eval-vendedor', modulos: ['evaluacion-vendedor'], tiendaCap: true, asesor: 'vendedor', cap: true,
