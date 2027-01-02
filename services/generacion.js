@@ -226,9 +226,12 @@ async function sembrarFijas() {
 
 // Regla (corregida 27-dic-2026): de AFILIACIONES entran las APROBADAS con bancarización
 // BOK, BJR, NB o BSD (quedan fuera BPE, BOB, BDD y lo que no esté aprobado).
+// 2-ene-2027: tampoco entran las de vivienda ALQUILADA.
 const BANCA_AFIL = ['BOK', 'BJR', 'NB', 'BSD'];
-const entraAfiliacion = (estado, banca) =>
-  String(estado || '').trim().toUpperCase() === 'APROBADO' && BANCA_AFIL.includes(String(banca || '').trim().toUpperCase());
+const esAlquilada = (v) => String(v || '').trim().toUpperCase().startsWith('ALQUILAD');
+const entraAfiliacion = (estado, banca, vivienda) =>
+  String(estado || '').trim().toUpperCase() === 'APROBADO' && BANCA_AFIL.includes(String(banca || '').trim().toUpperCase())
+  && !esAlquilada(vivienda);
 
 // Arma un objeto {CABECERA_NORMALIZADA: valor} por fila; ignora columnas sin cabecera
 // (en AFILIACIONES, A:B son metadatos del reporte).
@@ -261,7 +264,7 @@ const MAPEO = {
       return [dni(n.DNI), txt(n.SEDE), estado, banca, txt(n.RECURRENCIA), txt(n.TIPOCLIENTE), txt(n.ASESORDEVENTA),
         txt(n.FECHOREGISTRO ?? n.FECHAREGISTRO), txt(n.DEPARTAMENTO), txt(n.PROVINCIA), txt(n.DISTRITO),
         txt(n.CENTROPOBLADO), txt(n.DIRECCION), txt(n.TELEFONO), txt(n.VIVIENDA), txt(n.VIGENCIA), txt(n.CANAL),
-        txt(n.MOTIVO), entraAfiliacion(estado, banca), JSON.stringify(datos)];
+        txt(n.MOTIVO), entraAfiliacion(estado, banca, n.VIVIENDA), JSON.stringify(datos)];
     },
   },
   masiva: {
@@ -453,7 +456,8 @@ app.post('/generaciones/:id/candidatos', async (req, res) => {
       await client.query('DELETE FROM generacion_candidatos WHERE generacion_id = $1', [id]);
       // Las afiliaciones ya subidas se vuelven a evaluar con la regla vigente (no hay que resubirlas).
       await client.query(`UPDATE generacion_afiliaciones
-        SET entra = (upper(btrim(COALESCE(estado,''))) = 'APROBADO' AND upper(btrim(COALESCE(bancarizacion,''))) = ANY($2::text[]))
+        SET entra = (upper(btrim(COALESCE(estado,''))) = 'APROBADO' AND upper(btrim(COALESCE(bancarizacion,''))) = ANY($2::text[])
+                     AND upper(btrim(COALESCE(vivienda,''))) NOT LIKE 'ALQUILAD%')
         WHERE generacion_id = $1`, [id, BANCA_AFIL]);
       // Cambian los candidatos → la base armada (paso 3) queda vieja: se vuelve a armar.
       await client.query('DELETE FROM generacion_final WHERE generacion_id = $1', [id]);
@@ -564,7 +568,7 @@ app.get('/generaciones/:id/base/resumen', async (req, res) => {
   const id = ent(req.params.id);
   try {
     await ensureSchema();
-    const [tot, mot, tb, tc, zo, gen] = await Promise.all([
+    const [tot, mot, tb, tc, zo, gen, sr, rb] = await Promise.all([
       pgPool.query(`SELECT COUNT(*)::int total, COUNT(*) FILTER (WHERE entra)::int entran,
                            COUNT(*) FILTER (WHERE entra AND origen = 'AFILIACION')::int afiliaciones,
                            COUNT(*) FILTER (WHERE entra AND numeros IS NOT NULL)::int con_numeros,
@@ -572,7 +576,9 @@ app.get('/generaciones/:id/base/resumen', async (req, res) => {
                            COUNT(*) FILTER (WHERE entra AND proveedor1 IS NOT NULL)::int con_proveedor,
                            COUNT(*) FILTER (WHERE entra AND cel_actual IS NOT NULL)::int con_cel_actual,
                            COUNT(*) FILTER (WHERE entra AND detalle_gestion IS NOT NULL)::int con_gestion,
-                           COUNT(*) FILTER (WHERE entra AND bancarizado IS NULL AND origen <> 'AFILIACION')::int sin_masiva
+                           COUNT(*) FILTER (WHERE entra AND bancarizado IS NULL)::int sin_masiva,
+                           COUNT(*) FILTER (WHERE entra AND edad IS NULL)::int sin_edad,
+                           COUNT(*) FILTER (WHERE entra AND sede_asignada IS NOT NULL)::int asignados
                     FROM generacion_final WHERE generacion_id = $1`, [id]),
       pgPool.query(`SELECT motivo, COUNT(*)::int n FROM generacion_final WHERE generacion_id = $1 AND NOT entra
                     GROUP BY motivo ORDER BY n DESC`, [id]),
@@ -583,9 +589,15 @@ app.get('/generaciones/:id/base/resumen', async (req, res) => {
       pgPool.query(`SELECT COALESCE(zona, '(sin zona)') k, COUNT(*)::int n FROM generacion_final
                     WHERE generacion_id = $1 AND entra GROUP BY 1 ORDER BY n DESC`, [id]),
       pgPool.query(`SELECT base_en FROM generacion_base WHERE id = $1`, [id]),
+      // Cruces: sede (la asignada si ya se corrió el paso 4; si no, la zona) × recurrencia, y
+      // recurrencia × bancarización.
+      pgPool.query(`SELECT COALESCE(sede_asignada, zona, '(sin zona)') f, COALESCE(recurrencia, '(sin dato)') c, COUNT(*)::int n
+                    FROM generacion_final WHERE generacion_id = $1 AND entra GROUP BY 1, 2`, [id]),
+      pgPool.query(`SELECT COALESCE(recurrencia, '(sin dato)') f, COALESCE(bancarizado, 'SIN BANCARIZACIÓN') c, COUNT(*)::int n
+                    FROM generacion_final WHERE generacion_id = $1 AND entra GROUP BY 1, 2`, [id]),
     ]);
     res.json({ success: true, ...tot.rows[0], descartes: mot.rows, por_tipo_base: tb.rows, por_tipo_cliente: tc.rows,
-      por_zona: zo.rows, armado_en: gen.rows[0]?.base_en || null });
+      por_zona: zo.rows, sede_recurrencia: sr.rows, recurrencia_banca: rb.rows, armado_en: gen.rows[0]?.base_en || null });
   } catch (e) { console.error('❌ GET /generaciones/:id/base/resumen:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
 });
 

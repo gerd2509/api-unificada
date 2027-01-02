@@ -30,6 +30,7 @@ ok('afiliación APROBADO+BPE no entra', !entraAfiliacion('APROBADO', 'BPE'));
 ok('afiliación APROBADO+BJR y BSD entran', entraAfiliacion('APROBADO', 'BJR') && entraAfiliacion('APROBADO', 'bsd'));
 ok('afiliación APROBADO+BOB no entra', !entraAfiliacion('APROBADO', 'BOB'));
 ok('afiliación RECHAZADO+BOK no entra', !entraAfiliacion('RECHAZADO', 'BOK'));
+ok('afiliación ALQUILADA no entra', !entraAfiliacion('APROBADO', 'BOK', 'ALQUILADA') && entraAfiliacion('APROBADO', 'BOK', 'FAMILIAR'));
 const o = objetosDe({ headers: [null, '', 'SEDE', 'ESTADO', 'DNI', 'BANCARIZACIÓN'], rows: [['FECHA', 'x', 'RELENOR X', 'APROBADO', 1234567, 'NB']] });
 const f = MAPEO.afiliaciones.fila(o[0]);
 ok('afiliaciones: ignora columnas A:B sin cabecera', !('FECHA' in JSON.parse(f[f.length - 1])) && f[1] === 'RELENOR X');
@@ -74,6 +75,7 @@ const lineaMala = (sqlB.split('\n').find(l => /AS banca_mala/.test(l)) || '');
 ok('base: descarta DEF-DUD/OBSERVADO, no PÉRDIDA', /DEF-DUD/.test(lineaMala) && /OBSERVADO/.test(lineaMala) && !/PERDIDA/.test(lineaMala));
 ok('base: bancarización/edad con histórico (masivas + bases guardadas)', /FROM cartera_piso_cli p/.test(sqlB) && /hb\.banca\) AS bancarizado/.test(sqlB) && /he\.edad\) AS edad/.test(sqlB));
 ok('base: columnas del SELECT = COLS_FINAL', gb.COLS_FINAL.length === 52);
+ok('base: reasigna MOTUPE→OLMOS/MOCHUMI y MORROPE→LAMBAYEQUE', /THEN 'OLMOS'/.test(sqlB) && /THEN 'MOCHUMI'/.test(sqlB) && /WHEN zona = 'MORROPE' THEN 'LAMBAYEQUE'/.test(sqlB));
 ok('proveedor: cabeceras de celular', gb.esCabCel('CEL1') && gb.esCabCel('CELULAR') && !gb.esCabCel('DNITXT'));
 
 const s = app.listen(0, async () => {

@@ -20,8 +20,9 @@ const clave = (s) => String(s ?? '').toUpperCase().replace(/Ñ/g, '\u0001').norm
 
 const REALZZA = 'REALZZA CHICLAYO';
 const NO_ASIGNAR = 'NO ASIGNAR';
-// Desde enero-2027 estas zonas van a Realzza (decidido el 23-dic); se puede cambiar en el módulo.
-const A_REALZZA = ['CHICLAYO', 'CAYALTI', 'CHONGOYAPE', 'OYOTUN'];
+// Desde enero-2027 estas zonas van a Realzza (decidido el 23-dic; FERREÑAFE el 2-ene-2027);
+// se puede cambiar en el módulo.
+const A_REALZZA = ['CHICLAYO', 'CAYALTI', 'CHONGOYAPE', 'OYOTUN', 'FERREÑAFE'];
 
 /** Destino por defecto de una zona (sin elección guardada). null = no hay a dónde mandarla. */
 function destinoPorDefecto(zona, vendedoresPorSede) {

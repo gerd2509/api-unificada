@@ -48,6 +48,23 @@ const SQL_BANCA_LARGA = (col) => `CASE upper(btrim(COALESCE(${col}, '')))
     ${Object.entries(BANCA_LARGA).map(([k, v]) => `WHEN '${k}' THEN '${v}'`).join(' ')}
     ELSE NULLIF(btrim(${col}), '') END`;
 
+// Reasignación de zonas (2-ene-2027, pedido del usuario): las microzonas de MOTUPE pasan a OLMOS
+// o a MOCHUMI según su lista; todo MORROPE pasa a LAMBAYEQUE. (FERREÑAFE → Realzza se decide en
+// el paso 4, en _generacion_asignacion.js.) En afiliaciones la «microzona» es el centro poblado.
+const MOTUPE_A_OLMOS = ['ALAN GARCIA', 'BECERRA', 'CERRO LA VIEJA', 'CRUZ VERDE', 'DESMOTADORA', 'EL SIGLO', 'EL ZAPOTE',
+  'EL ZARCO', 'ESCUZA BARAJA', 'LETICIA', 'MONDRAGON', 'MOTP - CIUD/LOS COCOS', 'MOTP - CIUD/STA ROSA', 'MOTP - CIUDAD',
+  'MOTP - CPM/ANCHOVIRA', 'MOTP - CPM/CHOCHOPE', 'MOTP - CPM/EL ZARCO', 'MOTP - CPM/PALO BLANCO', 'MOTP - CPM/SALAS',
+  'MOTP - CPM/SALITRAL', 'MOTP - CPM/TONGORRAPE', 'MOTUPE', 'OLMOS', 'PUEBLO NUEVO SALITRAL', 'SALAS', 'SALITRAL',
+  'TONGORRAPE (LA CAPILLA)'];
+const MOTUPE_A_MOCHUMI = ['EL MARQUEZ', 'EL PAPAYO', 'JAYANCA', 'SAN CARRANCO', 'SAN ISIDRO'];
+const lista = (xs) => xs.map(x => `'${x.replace(/'/g, "''")}'`).join(', ');
+const MZ = `upper(regexp_replace(btrim(COALESCE(microzona, '')), '\\s+', ' ', 'g'))`;
+const SQL_ZONA_FINAL = `CASE
+    WHEN zona = 'MOTUPE' AND ${MZ} IN (${lista(MOTUPE_A_OLMOS)}) THEN 'OLMOS'
+    WHEN zona = 'MOTUPE' AND ${MZ} IN (${lista(MOTUPE_A_MOCHUMI)}) THEN 'MOCHUMI'
+    WHEN zona = 'MORROPE' THEN 'LAMBAYEQUE'
+    ELSE zona END`;
+
 // Orden de los descartes: el motivo es el primero que aplica.
 const DESCARTES = [
   ['compra_reciente', 'Compró en el mes anterior o en este mes'],
@@ -179,7 +196,7 @@ fi AS (
   LEFT JOIN hb ON hb.dni = u.dni
   LEFT JOIN he ON he.dni = u.dni
 )
-SELECT dni, origen, tipo_base, tipo_cliente, recurrencia, vigencia, nombre, sede, zona, microzona, departamento,
+SELECT dni, origen, tipo_base, tipo_cliente, recurrencia, vigencia, nombre, sede, ${SQL_ZONA_FINAL} AS zona, microzona, departamento,
        provincia, distrito, centro_poblado, tipo_via, nombre_via, numero_via, tipo_zona, referencia, telefono, movil,
        nextel, fax, email, aval1, relacion_aval1, referidos, condicion_domicilio, cme6, cme12, vendedor, monto_cuota,
        cuotas_adeuda, cuotas_pagadas, ultima_fecha_pago, dias, rango, proveedor1, proveedor2, proveedor3, cel_actual,
@@ -214,4 +231,4 @@ function filaProveedor(n, cabs, dniFn) {
   return [d, cels[0] || null, cels[1] || null, cels[2] || null];
 }
 
-module.exports = { sqlArmado, COLS_FINAL, DESCARTES, SQL_TIPO_CLIENTE, FONOS, filaProveedor, esCabCel };
+module.exports = { sqlArmado, COLS_FINAL, DESCARTES, SQL_TIPO_CLIENTE, FONOS, filaProveedor, esCabCel, MOTUPE_A_OLMOS, MOTUPE_A_MOCHUMI };
