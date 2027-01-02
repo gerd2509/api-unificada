@@ -586,18 +586,35 @@ app.get('/generaciones/:id/base/resumen', async (req, res) => {
                     GROUP BY 1 ORDER BY n DESC`, [id]),
       pgPool.query(`SELECT tipo_cliente k, COUNT(*)::int n FROM generacion_final WHERE generacion_id = $1 AND entra
                     GROUP BY 1 ORDER BY n DESC`, [id]),
-      pgPool.query(`SELECT COALESCE(zona, '(sin zona)') k, COUNT(*)::int n FROM generacion_final
-                    WHERE generacion_id = $1 AND entra GROUP BY 1 ORDER BY n DESC`, [id]),
+      pgPool.query(`SELECT zona, sede_asignada, COUNT(*)::int n FROM generacion_final
+                    WHERE generacion_id = $1 AND entra GROUP BY 1, 2`, [id]),
       pgPool.query(`SELECT base_en FROM generacion_base WHERE id = $1`, [id]),
       // Cruces: sede (la asignada si ya se corrió el paso 4; si no, la zona) × recurrencia, y
       // recurrencia × bancarización.
-      pgPool.query(`SELECT COALESCE(sede_asignada, zona, '(sin zona)') f, COALESCE(recurrencia, '(sin dato)') c, COUNT(*)::int n
-                    FROM generacion_final WHERE generacion_id = $1 AND entra GROUP BY 1, 2`, [id]),
+      pgPool.query(`SELECT zona, sede_asignada, COALESCE(recurrencia, '(sin dato)') c, COUNT(*)::int n
+                    FROM generacion_final WHERE generacion_id = $1 AND entra GROUP BY 1, 2, 3`, [id]),
       pgPool.query(`SELECT COALESCE(recurrencia, '(sin dato)') f, COALESCE(bancarizado, 'SIN BANCARIZACIÓN') c, COUNT(*)::int n
                     FROM generacion_final WHERE generacion_id = $1 AND entra GROUP BY 1, 2`, [id]),
     ]);
+    // Sede de destino de cada cliente, como quedará tras el paso 4: la asignada si ya se corrió; si no,
+    // el destino de su zona (elegido y guardado, o el de por defecto). Realzza se muestra como «REALZZA».
+    const [vend, dest] = await Promise.all([vendedoresActivos(), destinosGuardados()]);
+    const destinoDe = (zona, asignada) => {
+      const d = asignada || dest.get(clave(zona)) || destinoPorDefecto(zona, vend);
+      if (!d) return `${zona || '(sin zona)'} (sin destino)`;
+      return clave(d).startsWith('REALZZA') ? 'REALZZA' : d;
+    };
+    const porSede = new Map();
+    for (const r of zo.rows) {
+      const k = destinoDe(r.zona, r.sede_asignada);
+      const o = porSede.get(k) || { k, n: 0, zonas: new Set() };
+      o.n += r.n; if (r.zona) o.zonas.add(r.zona); porSede.set(k, o);
+    }
+    const por_zona = [...porSede.values()].sort((a, b) => b.n - a.n)
+      .map(o => ({ k: o.k, n: o.n, zonas: [...o.zonas].sort().join(', ') }));
+    const sede_recurrencia = sr.rows.map(r => ({ f: destinoDe(r.zona, r.sede_asignada), c: r.c, n: r.n }));
     res.json({ success: true, ...tot.rows[0], descartes: mot.rows, por_tipo_base: tb.rows, por_tipo_cliente: tc.rows,
-      por_zona: zo.rows, sede_recurrencia: sr.rows, recurrencia_banca: rb.rows, armado_en: gen.rows[0]?.base_en || null });
+      por_zona, sede_recurrencia, recurrencia_banca: rb.rows, armado_en: gen.rows[0]?.base_en || null });
   } catch (e) { console.error('❌ GET /generaciones/:id/base/resumen:', e); res.status(500).json({ success: false, message: 'Error interno del servidor.' }); }
 });
 
