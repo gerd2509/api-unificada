@@ -40,6 +40,14 @@ const SQL_TIPO_CLIENTE = `CASE
   WHEN c.vigencia = 'DORMIDO' THEN 'DORMIDO'
   ELSE '' END`;
 
+// Bancarización de AFILIACIONES viene en código (BOK, NB…): se pasa al nombre largo de la consulta
+// masiva para que la base salga en un solo formato.
+const BANCA_LARGA = { NB: 'NO BANCARIZADO', BOK: 'BANCARIZADO OK', BJR: 'BANCARIZADO JUNIOR', BSD: 'BANCARIZADO SIN DEUDA',
+  BPE: 'BANCARIZADO PERDIDA', BDD: 'BANCARIZADO DEF-DUD', BOB: 'BANCARIZADO OBSERVADO' };
+const SQL_BANCA_LARGA = (col) => `CASE upper(btrim(COALESCE(${col}, '')))
+    ${Object.entries(BANCA_LARGA).map(([k, v]) => `WHEN '${k}' THEN '${v}'`).join(' ')}
+    ELSE NULLIF(btrim(${col}), '') END`;
+
 // Orden de los descartes: el motivo es el primero que aplica.
 const DESCARTES = [
   ['compra_reciente', 'Compró en el mes anterior o en este mes'],
@@ -87,6 +95,22 @@ ms AS (
   SELECT DISTINCT ON (dni) dni, telefono, edad, bancarizacion, cliente, datos
   FROM generacion_masiva WHERE generacion_id = $1 ORDER BY dni, id DESC
 ),
+-- Histórico de bancarización y edad para quien NO viene en la consulta masiva de esta generación:
+-- consultas masivas de generaciones anteriores + bases asignadas guardadas (Tendencia de Cartera,
+-- desde jul-2026). Se toma el dato más reciente hasta el corte; la edad se corre los años pasados.
+hist AS (
+  SELECT btrim(m.dni) AS dni, NULLIF(btrim(m.bancarizacion), '') AS banca, NULLIF(m.edad, 0) AS edad, b.fecha_corte::date AS f
+  FROM generacion_masiva m JOIN generacion_base b ON b.id = m.generacion_id
+  WHERE m.generacion_id <> $1 AND b.fecha_corte <= $2::date AND btrim(m.dni) IN (SELECT dni FROM un)
+  UNION ALL
+  SELECT btrim(p.dni), NULLIF(btrim(p.bancarizado), ''), NULLIF(p.edad, 0), make_date(p.anio, p.mes, 1)
+  FROM cartera_piso_cli p
+  WHERE make_date(p.anio, p.mes, 1) <= $2::date AND (p.bancarizado IS NOT NULL OR p.edad IS NOT NULL)
+    AND btrim(p.dni) IN (SELECT dni FROM un)
+),
+hb AS (SELECT DISTINCT ON (dni) dni, banca FROM hist WHERE banca IS NOT NULL ORDER BY dni, f DESC),
+he AS (SELECT DISTINCT ON (dni) dni, edad + EXTRACT(YEAR FROM age($2::date, f))::int AS edad
+       FROM hist WHERE edad IS NOT NULL ORDER BY dni, f DESC),
 -- Última gestión de sedes hasta el corte (sheet de sedes + registros de la plataforma).
 ge AS (
   SELECT DISTINCT ON (dni) dni, det, producto_interes, celular_actualizado, mt FROM (
@@ -130,7 +154,7 @@ fi AS (
     pv.cel1 AS proveedor1, pv.cel2 AS proveedor2, pv.cel3 AS proveedor3,
     CASE WHEN ${dig('ge.celular_actualizado')} ~ '^9[0-9]{8}$' THEN ${dig('ge.celular_actualizado')} END AS cel_actual,
     a.telefono AS tel_afil, ms.telefono AS tel_masiva,
-    COALESCE(ms.bancarizacion, a.bancarizacion) AS bancarizado,
+    COALESCE(NULLIF(btrim(ms.bancarizacion), ''), ${SQL_BANCA_LARGA('a.bancarizacion')}, hb.banca) AS bancarizado,
     COALESCE(ms.datos->>'DEUDASBS', ms.datos->>'DEUDA SBS') AS deuda_sbs,
     ms.cliente AS recurrencia_banca,
     COALESCE(NULLIF(ms.edad, 0), (
@@ -138,7 +162,7 @@ fi AS (
         WHEN s ~ '^[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}$' THEN to_date(s, 'DD/MM/YYYY')
         WHEN s ~ '^[0-9]{5}([.][0-9]+)?$' THEN DATE '1899-12-30' + floor(s::numeric)::int
         END AS fn FROM (SELECT btrim(COALESCE(ms.datos->>'FECHANAMCIMIENTO', ms.datos->>'FECHANACIMIENTO', '')) AS s) s0) f0
-      WHERE fn IS NOT NULL)) AS edad,
+      WHERE fn IS NOT NULL), he.edad) AS edad,
     ge.det AS detalle_gestion, ge.producto_interes, ge.mt::date AS fecha_gestion,
     (vr.dni IS NOT NULL) AS compra_reciente,
     (upper(COALESCE(ms.bancarizacion, '')) LIKE '%DEF-DUD%' OR upper(COALESCE(ms.bancarizacion, '')) LIKE '%OBSERVADO%') AS banca_mala,
@@ -152,6 +176,8 @@ fi AS (
   LEFT JOIN ms ON ms.dni = u.dni
   LEFT JOIN ge ON ge.dni = u.dni
   LEFT JOIN vr ON vr.dni = u.dni
+  LEFT JOIN hb ON hb.dni = u.dni
+  LEFT JOIN he ON he.dni = u.dni
 )
 SELECT dni, origen, tipo_base, tipo_cliente, recurrencia, vigencia, nombre, sede, zona, microzona, departamento,
        provincia, distrito, centro_poblado, tipo_via, nombre_via, numero_via, tipo_zona, referencia, telefono, movil,

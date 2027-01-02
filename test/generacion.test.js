@@ -70,7 +70,9 @@ const { asignar } = require('../services/_generacion_asignacion');
 }
 const sqlC = require('../services/_generacion_candidatos').sqlCandidatos();
 ok('candidatos: dormido sin deuda y rango 1-5', /adeuda = 0 AND dias > 365/.test(sqlC) && /AND COALESCE\(rango BETWEEN 1 AND 5, false\)\s+AND microzona IN \(SELECT microzona FROM mzd\)/.test(sqlC));
-ok('base: descarta DEF-DUD/OBSERVADO, no PÉRDIDA', /DEF-DUD/.test(sqlB) && /OBSERVADO/.test(sqlB) && !/PERDIDA/.test(sqlB));
+const lineaMala = (sqlB.split('\n').find(l => /AS banca_mala/.test(l)) || '');
+ok('base: descarta DEF-DUD/OBSERVADO, no PÉRDIDA', /DEF-DUD/.test(lineaMala) && /OBSERVADO/.test(lineaMala) && !/PERDIDA/.test(lineaMala));
+ok('base: bancarización/edad con histórico (masivas + bases guardadas)', /FROM cartera_piso_cli p/.test(sqlB) && /hb\.banca\) AS bancarizado/.test(sqlB) && /he\.edad\) AS edad/.test(sqlB));
 ok('base: columnas del SELECT = COLS_FINAL', gb.COLS_FINAL.length === 52);
 ok('proveedor: cabeceras de celular', gb.esCabCel('CEL1') && gb.esCabCel('CELULAR') && !gb.esCabCel('DNITXT'));
 

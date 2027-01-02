@@ -2488,6 +2488,10 @@ async function ensureCarteraPisoSchema() {
       telefonos TEXT
     );
     CREATE INDEX IF NOT EXISTS ix_cartera_piso_cli_mes ON cartera_piso_cli (anio, mes);
+    -- Bancarización y edad de la base asignada: Generación de Base las usa como histórico
+    -- para los clientes que no vienen en la consulta masiva.
+    ALTER TABLE cartera_piso_cli ADD COLUMN IF NOT EXISTS bancarizado TEXT;
+    ALTER TABLE cartera_piso_cli ADD COLUMN IF NOT EXISTS edad INTEGER;
   `);
   carteraPisoLista = true;
 }
@@ -2520,7 +2524,7 @@ app.get('/cartera-piso/:anio/:mes', async (req, res) => {
 });
 
 // PUT /cartera-piso/:anio/:mes — reemplaza la cartera del mes.
-// Body: { archivo, clientes: [{ dni, asesor, sede, tipoCliente, telefonos }] }
+// Body: { archivo, clientes: [{ dni, asesor, sede, tipoCliente, telefonos, bancarizado?, edad? }] }
 app.put('/cartera-piso/:anio/:mes', async (req, res) => {
   if (!pgPool) return res.status(500).json({ success: false, message: 'Base de datos no configurada.' });
   const anio = parseInt(req.params.anio, 10), mes = parseInt(req.params.mes, 10);
@@ -2534,20 +2538,23 @@ app.put('/cartera-piso/:anio/:mes', async (req, res) => {
     await client.query('BEGIN');
     // Si se vuelve a guardar la MISMA cartera, no se borra y reinserta todo (ahorra Disk IO
     // de Supabase): solo se actualiza la cabecera del mes.
-    const nuevas = clientes.map(c => [t(c.dni), t(c.asesor), t(c.sede), t(c.tipoCliente), t(c.telefonos)].join('\u0001'));
+    const edad = (v) => { const n = parseInt(String(v ?? '').replace(/\D/g, ''), 10); return n > 0 && n < 120 ? n : null; };
+    const nuevas = clientes.map(c => [t(c.dni), t(c.asesor), t(c.sede), t(c.tipoCliente), t(c.telefonos),
+      t(c.bancarizado), edad(c.edad)].join('\u0001'));
     const { rows: previas } = await client.query(
-      `SELECT dni, asesor, sede, tipo_cliente, telefonos FROM cartera_piso_cli WHERE anio = $1 AND mes = $2 ORDER BY id`, [anio, mes]);
+      `SELECT dni, asesor, sede, tipo_cliente, telefonos, bancarizado, edad FROM cartera_piso_cli
+       WHERE anio = $1 AND mes = $2 ORDER BY id`, [anio, mes]);
     const igual = previas.length === nuevas.length &&
-      previas.every((r, i) => [r.dni, r.asesor, r.sede, r.tipo_cliente, r.telefonos].join('\u0001') === nuevas[i]);
+      previas.every((r, i) => [r.dni, r.asesor, r.sede, r.tipo_cliente, r.telefonos, r.bancarizado, r.edad].join('\u0001') === nuevas[i]);
     if (!igual) await client.query('DELETE FROM cartera_piso_cli WHERE anio = $1 AND mes = $2', [anio, mes]);
     const CHUNK = 2000;
     for (let i = 0; !igual && i < clientes.length; i += CHUNK) {
       const ch = clientes.slice(i, i + CHUNK);
       await client.query(
-        `INSERT INTO cartera_piso_cli (anio, mes, dni, asesor, sede, tipo_cliente, telefonos)
-         SELECT $1, $2, * FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[])`,
+        `INSERT INTO cartera_piso_cli (anio, mes, dni, asesor, sede, tipo_cliente, telefonos, bancarizado, edad)
+         SELECT $1, $2, * FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::int[])`,
         [anio, mes, ch.map(c => t(c.dni)), ch.map(c => t(c.asesor)), ch.map(c => t(c.sede)),
-         ch.map(c => t(c.tipoCliente)), ch.map(c => t(c.telefonos))]);
+         ch.map(c => t(c.tipoCliente)), ch.map(c => t(c.telefonos)), ch.map(c => t(c.bancarizado)), ch.map(c => edad(c.edad))]);
     }
     const subidoPor = (req.usuario && (req.usuario.nombre || req.usuario.usuario)) || null;
     await client.query(
